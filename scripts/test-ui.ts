@@ -30,6 +30,17 @@ async function main() {
     assert.ok(value, message);
     passed++;
   }
+  const { normalizeRole, can } = await import("../src/lib/ui/permissions");
+  for (const value of [undefined, null, "", "OWNER", "admin"]) {
+    check(normalizeRole(value) === null, "unresolved role remains unknown");
+    check(!can(normalizeRole(value), "members:manage"), "unknown role cannot manage members");
+    check(!can(normalizeRole(value), "tasks:read"), "unknown role receives no presentation permission");
+  }
+  for (const role of ["ADMIN", "MANAGER", "MEMBER"] as const) {
+    check(normalizeRole(role) === role, "valid role preserved");
+    check(can(role, "tasks:read"), "valid role can read tasks");
+    check(can(role, "members:manage") === (role === "ADMIN"), "member management remains admin only");
+  }
   async function answer(index: number, body: unknown, status = 200) {
     await act(async () =>
       pending[index].resolve(new Response(JSON.stringify(body), { status })),

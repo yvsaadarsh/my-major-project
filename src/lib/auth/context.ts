@@ -23,6 +23,8 @@ export type MembershipWithOrganization = Pick<
 };
 
 export type AuthenticatedRequestContext = {
+  /** Verified epoch retained when a route reissues the session cookie. */
+  sessionEpoch: number;
   activeOrganizationId: string | null;
   memberships: MembershipWithOrganization[];
   user: SafeUser;
@@ -105,6 +107,7 @@ export async function requireAuthenticatedUser(): Promise<AuthenticatedRequestCo
     ) ?? user.memberships[0];
 
   return {
+    sessionEpoch: user.sessionEpoch,
     activeOrganizationId: activeMembership?.organizationId ?? null,
     memberships: user.memberships,
     user: {

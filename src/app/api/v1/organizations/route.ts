@@ -58,6 +58,7 @@ export async function POST(request: NextRequest) {
 
     const token = await createSessionToken({
       activeOrganizationId: result.organization.id,
+      sessionEpoch: auth.sessionEpoch,
       userId: auth.user.id,
     });
     const response = json(result, 201);

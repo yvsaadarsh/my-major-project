@@ -188,10 +188,15 @@ async function applyUpdate(
         : null;
 
   return prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-    await tx.task.updateMany({
+    const result = await tx.task.updateMany({
       where: {
         id: taskId,
         organizationId: tenant.tenantId,
+        // PostgreSQL rechecks this predicate after a concurrent reassignment
+        // commits, so the earlier authorization read cannot grant stale access.
+        ...(tenant.role === MembershipRole.MEMBER
+          ? { assignedToUserId: tenant.user.id }
+          : {}),
       },
       data: {
         assignedToUserId: input.assignedToUserId,
@@ -211,6 +216,14 @@ async function applyUpdate(
         title: input.title,
       },
     });
+
+    if (result.count !== 1) {
+      throw new ApiError(
+        409,
+        "assignment_changed",
+        "The task changed or is no longer assigned to you. Refresh and try again.",
+      );
+    }
 
     const updated = await tx.task.findFirstOrThrow({
       where: {

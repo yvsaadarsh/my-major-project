@@ -5,9 +5,10 @@ plus the known gaps to close before production.
 
 ## Threat model
 
-Assume hostile tenants, compromised user sessions, and malicious input. The core
-guarantee is: **a member of organization A can never read or mutate data in
-organization B**, through any path (API, search, dashboards, exports).
+Assume hostile tenants, compromised user sessions, and malicious input. The isolation requirement is that an organization membership must not grant
+access to another organization's records. Scoped handlers and composite foreign
+keys enforce this in the implemented paths; targeted tests are evidence for
+those paths, not a proof covering every possible request or concurrency schedule.
 
 ## Tenant isolation (defense in depth)
 
@@ -37,12 +38,11 @@ handler can accidentally skip auth, tenant resolution, or permission checks.
 - **Passwords:** bcrypt, cost 12. Never stored or logged in plaintext.
 - **Registration/login:** validated with Zod; emails normalized to lowercase.
 
-### Cookie hardening — action required
+### Cookie hardening
 
-`sessionCookieOptions()` currently sets `secure: false` for local HTTP
-development. **Before any HTTPS/production deployment, set `secure: true`** (ideally
-gated on `NODE_ENV === "production"`). Consider also `SameSite=Strict` for the
-session cookie if no cross-site flows are required.
+`sessionCookieOptions()` sets `secure: true` when `NODE_ENV=production` and
+allows local HTTP in development. Cookies are host-only, HTTP-only and
+SameSite=Lax; logout clears the same cookie attributes.
 
 ## Authorization
 
@@ -51,7 +51,9 @@ session cookie if no cross-site flows are required.
   (e.g. `projects:create`, `tasks:assign`, `members:manage`).
 - `assertPermission(role, permission)` throws `403 forbidden` when denied.
 - `canManageRole` prevents privilege escalation (only ADMIN manages roles).
-- `assertNotLastActiveAdmin` prevents an org from being left with no admin.
+- Member role/removal routes lock the organization row, revalidate the active
+  administrator, and run `assertNotLastActiveAdmin` and the write in the same
+  transaction. This serializes concurrent demotion/removal requests.
 - The UI hides unpermitted actions (`src/lib/ui/permissions.ts`) but the **server
   is authoritative** — the UI check is convenience, not enforcement.
 
@@ -230,3 +232,29 @@ Cookie `secure` was already correct (`secure: process.env.NODE_ENV === "producti
 - [ ] Structured audit logging for role-change / invite / delete.
 - [ ] Dependency vulnerability scanning in CI.
 - [x] Security headers (CSP, HSTS, X-Content-Type-Options, Referrer-Policy).
+
+## Phase 2 concurrency guarantees (2026-11-03)
+
+- Ordinary member task-status updates include the current assignee in the SQL
+  write predicate. A reassignment between authorization and writing yields
+  `409 assignment_changed` with no task activity write.
+- Competing member-management requests serialize per organization. An actor
+  demoted/disabled while waiting receives `409 membership_changed`; the existing
+  `409 last_admin`, self-demotion and self-removal guards remain.
+- Failed-login updates lock the account row and fold each failure into freshly
+  read state. Successful login clears stored lockout fields unconditionally,
+  rather than trusting the pre-password-check snapshot.
+- Password rotation compares the verified hash and epoch in the write predicate,
+  increments the epoch atomically, and returns `409 password_changed` without a
+  new cookie for a stale concurrent request. Existing session verification rejects
+  earlier epochs. Organization creation retains the verified session epoch when
+  issuing its replacement cookie.
+- `normalizeRole` returns null for unknown/missing roles; `can` grants no
+  presentation permissions for that state. Valid role grants are unchanged.
+
+These guarantees were tested using real PostgreSQL and application handlers.
+The test harness supplies only Next's request-cookie transport; it does not mock
+Prisma, authentication, JWTs, permissions or password hashing. See
+[Phase 2 report](PHASE-2-IMPLEMENTATION-REPORT.md) for evidence and limits.
+This does not certify all in-flight authorization changes, unrelated graph-write
+races, or simulation Apply; those are outside this focused patch.

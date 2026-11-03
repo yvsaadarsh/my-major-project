@@ -79,16 +79,17 @@ const rolePermissions: Record<Role, Permission[]> = {
 
 export const roles: Role[] = ["ADMIN", "MANAGER", "MEMBER"];
 
-export function normalizeRole(role?: string | null): Role {
+export function normalizeRole(role?: string | null): Role | null {
   if (role === "ADMIN" || role === "MANAGER" || role === "MEMBER") {
     return role;
   }
 
-  return "ADMIN";
+  return null;
 }
 
-export function can(role: Role, permission: Permission) {
-  return rolePermissions[role].includes(permission);
+export function can(role: Role | null | undefined, permission: Permission) {
+  const knownRole = normalizeRole(role);
+  return knownRole !== null && rolePermissions[knownRole].includes(permission);
 }
 
 export function roleLabel(role: Role) {
