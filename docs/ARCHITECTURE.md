@@ -153,8 +153,8 @@ Non-negotiables:
 - **Policy Studio:** interprets text into a validated rule draft; saving and
   activation are separate, authorized actions. AI-created rules start disabled.
 - **What-If Simulation:** computes deterministic diffs without mutating the
-  project; a separately authorized apply operation checks a signed snapshot,
-  transaction conflicts and replay. AI interpretation/narration can fall back;
+  project; a separately authorized apply operation verifies a signed proposal,
+  its state fingerprint, transaction conflicts and one-time consumption. AI interpretation/narration can fall back;
   a successful simulation is not proof of a live model response.
 - **Task composition:** validates parsed task suggestions before the user saves.
 - **Retrospectives, health narratives and forecasts:** narrate already-scoped
@@ -183,3 +183,40 @@ view preferences subscribe to browser storage through `useSyncExternalStore`.
 
 See `docs/SECURITY.md` and `docs/DATABASE.md` for deeper detail, and
 `docs/SHORTCUTS.md` for the keyboard surface and search ranking rules.
+
+### Simulation integrity (Phase 3)
+
+Preview runs a PostgreSQL read-only Repeatable Read transaction. The structured
+change is validated before optional narration; missing AI configuration still
+returns a deterministic diff with explicit fallback provenance. No proposal row
+is created during preview.
+
+The response contains `snapshotToken` (a canonical SHA-256 content digest),
+`proposalToken` (HMAC-SHA256 authenticated review) and `reviewedAt`. Apply requires
+the same validated change and both tokens. The signature binds tenant, project,
+reviewer, change, digest, effective review time, expiry and a random nonce.
+Neither the digest nor a client-provided change is independent authorization.
+
+The signed review time freezes clock-dependent analysis for a 15-minute approval
+window. New task creation/completion timestamps and generated due-date-history
+entries use that effective time; the consumption audit has its actual database
+write time. Expired or no-op proposals must be simulated again. This defines
+an as-reviewed comparison, not a promise that today's clock can never change a
+health assessment later.
+
+Apply runs at Serializable isolation. Its existing `ActivityLog` primary key,
+set to the proposal nonce, is the one-time consumption record; audit insertion,
+mutation, task history and deterministic task-status automation effects commit
+or roll back together. No new schema is required. Retain consumption rows at
+least until their token expires. Key rotation invalidates outstanding proposals.
+
+Dependency writes share a tenant-level organization row-version lock. A harmless
+`updated_at = updated_at` SQL UPDATE advances MVCC state without changing visible
+metadata, so a Serializable waiter cannot silently use a snapshot predating an
+ordinary dependency writer. Preview never obtains this write lock. Cycles use
+the existing normalized tenant graph (`DEPENDS_ON` reverses direction;
+`RELATED_TO` is non-ordering). Both endpoints must be tenant-owned and at least
+one must participate in the selected project.
+
+See [Phase 3 report](PHASE-3-IMPLEMENTATION-REPORT.md) for fingerprint fields,
+side-effect policy, PostgreSQL evidence and remaining limitations.

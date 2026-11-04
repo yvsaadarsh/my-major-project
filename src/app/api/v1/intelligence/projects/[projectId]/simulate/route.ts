@@ -1,28 +1,6 @@
-/**
- * POST /api/v1/intelligence/projects/:projectId/simulate
- *
- * What-If Simulation — Feature 1, Phases 3+4.
- *
- * Flow:
- *   1. Auth + permission guard (projects:simulate — ADMIN/MANAGER only).
- *   2. Parse and Zod-validate the request body.
- *   3. Load project snapshot (tenant-scoped, same loader as forecast/narrative).
- *   4. AI Call 1 (Haiku/callFast) — interpret the scenario.
- *      → If needs_clarification: return early with the question.
- *   5. Deterministic simulation engine — clone state, apply change, recompute
- *      health, produce diff. All numbers computed here, never by the model.
- *   6. AI Call 2 (Sonnet/streamQuality buffered) — narrate the diff.
- *      → Falls back to a deterministic summary if Call 2 fails.
- *   7. Return full JSON result: diff + narration + snapshotToken.
- *
- * P0 rules enforced:
- *   - No DB writes. Simulation is purely read + in-memory.
- *   - healthDelta, severity, verdict come from the engine — never from model output.
- *   - Model output from Call 1 is Zod-validated before use.
- *   - snapshotToken is project.updatedAt.toISOString() — passed to the client
- *     so it can send it back with the Apply request for stale-write detection.
- *   - Tenant isolation: loadProjectIntelligenceSnapshot 404s for wrong-tenant IDs.
- */
+/** Read-only review: repeatable-read snapshot, validated deterministic diff,
+ * optional AI narration, and a signed, expiring proposal. No proposal row is
+ * written until Apply consumes its unique nonce as the simulation audit ID. */
 
 import { z } from "zod";
 
@@ -37,8 +15,9 @@ import {
 } from "@/lib/ai";
 import { Permission } from "@/lib/rbac";
 import { simulationRequestSchema } from "@/lib/validators";
-import { loadProjectIntelligenceSnapshot } from "@/lib/intelligence/project-snapshot";
-import { snapshotTokenFromSnapshot } from "@/lib/intelligence/snapshot-token";
+import { prisma } from "@/lib/db";
+import { readReview, validateReview } from "@/lib/simulation/review";
+import { signProposal } from "@/lib/simulation/proposal";
 import { runSimulation } from "@/lib/domain/simulation/engine";
 import {
   describeChange,
@@ -95,20 +74,6 @@ export const POST = withTenantGuard<{ projectId: string }>(
     const { projectId } = await context.params;
     const now = new Date();
 
-    // Shared shape with POST /api/v1/automations/interpret: an unconfigured
-    // deployment is a 501 with the `ai_not_configured` code on both AI routes,
-    // so the client can handle "feature switched off" once rather than per
-    // route. A genuine upstream failure remains a 502.
-    if (!isAiConfigured()) {
-      return json(
-        {
-          error: "ai_not_configured",
-          message: "AI features are not configured for this deployment.",
-        },
-        501,
-      );
-    }
-
     // ── 1. Parse + validate request body ──────────────────────────────────────
     //
     // Any `snapshotToken` the client sends is deliberately ignored. The token
@@ -118,11 +83,14 @@ export const POST = withTenantGuard<{ projectId: string }>(
     const { scenario, change } = body;
 
     // ── 2. Load tenant-scoped snapshot (404 for wrong-tenant project) ─────────
-    const snapshot = await loadProjectIntelligenceSnapshot(
-      tenant.tenantId,
-      projectId,
-      now,
-    );
+    const review = await prisma.$transaction(async tx => {
+      // Enforce preview read-only at PostgreSQL as well as in application code.
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      const loaded = await readReview(tx, tenant.tenantId, projectId, change, now);
+      await validateReview(tx, tenant.tenantId, projectId, change, loaded);
+      return loaded;
+    }, { isolationLevel: "RepeatableRead" });
+    const snapshot = review.snapshot;
 
     // ── 3. AI Call 1 — interpret the scenario ────────────────────────────────
     //
@@ -146,10 +114,10 @@ export const POST = withTenantGuard<{ projectId: string }>(
       },
     });
 
-    let interpretedIntent = "";
+    let interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
     const aiProvenance = { interpretation: "fallback", narration: "fallback" };
 
-    try {
+    if (isAiConfigured()) try {
       const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage);
       const parsed = interpretResultSchema.safeParse(JSON.parse(raw));
 
@@ -183,7 +151,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
     // Quality model (Sonnet) for prose. Buffered — the client needs the full
     // JSON (diff + narration) before it can render the Decision Center.
     // Falls back to a deterministic summary if the upstream call fails.
-    let narration: string;
+    let narration = deterministicNarration(interpretedIntent, change.type, diff.healthDelta, diff.severity, diff.verdict);
 
     const call2UserMessage = JSON.stringify({
       scenario,
@@ -206,7 +174,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
       signalChanges: diff.signalChanges,
     });
 
-    try {
+    if (isAiConfigured()) try {
       narration = await collectStream(
         streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage),
       );
@@ -235,17 +203,6 @@ export const POST = withTenantGuard<{ projectId: string }>(
 
     // ── 6. Return result ──────────────────────────────────────────────────────
     //
-    // snapshotToken is a fingerprint of `snapshot` — the exact state the diff
-    // was computed from — so the relationship between the simulated state and
-    // the token is total: equal tokens mean nothing the simulation reads has
-    // changed. Apply recomputes it from the live database inside its
-    // transaction and rejects a mismatch.
-    //
-    // `change` is the Zod-validated structured change, echoed so the review
-    // panel shows what the server actually parsed (schema defaults included)
-    // and the client sends that same object back to Apply. The narration and
-    // interpreted intent remain descriptive only — neither determines which
-    // mutation executes.
     return json({
       status: "simulated",
       aiProvenance,
@@ -254,7 +211,9 @@ export const POST = withTenantGuard<{ projectId: string }>(
       changeDescription: describeChange(change),
       diff,
       narration,
-      snapshotToken: snapshotTokenFromSnapshot(snapshot),
+      snapshotToken: review.token,
+      proposalToken: signProposal({ organizationId: tenant.tenantId, projectId, actorUserId: tenant.user.id, change, snapshotToken: review.token, reviewedAt: now.toISOString() }),
+      reviewedAt: now.toISOString(),
     });
   },
 );

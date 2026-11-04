@@ -14,16 +14,15 @@
  *    kept, so it will not be retried) and continue. One rule failing never throws
  *    out of the dispatcher.
  *
- * There is NO background runner: `runAutomationsForEvent` is called inline right
- * after the mutation that produced the event (e.g. a task status change), and
- * `runScheduledAutomations` is exposed via `POST /api/v1/automations/run` for a
- * future cron/scheduled task to poll. Both share the same idempotent pipeline.
+ * Ordinary/simulated task updates use runTaskStatusAutomationsInTransaction:
+ * task, activity, rule claims and deterministic effects roll back together.
+ * The best-effort dispatcher above remains for other callers and scheduled
+ * automations. No background runner or external AI call is added to mutations.
  */
 import {
   AutomationRunStatus,
   MembershipRole,
   MembershipStatus,
-  MilestoneStatus,
   Prisma,
   type PrismaClient,
 } from "@/generated/prisma/client";
@@ -37,7 +36,8 @@ import {
   type HealthStatus,
   type PlannedAction,
 } from "@/lib/domain/automation-engine";
-import { milestoneCompletion } from "@/lib/domain/work-intelligence";
+export { recomputeMilestoneStatus } from "@/lib/domain/work-intelligence";
+import { milestoneCompletion, recomputeMilestoneStatus } from "@/lib/domain/work-intelligence";
 import {
   analyzeProjectHealth,
   blockerIdsFrom,
@@ -89,29 +89,6 @@ type LoadedRule = AutomationRuleLike & {
 };
 
 /**
- * Deterministic milestone status recompute from task completion. DONE at 100%;
- * otherwise AT_RISK once past due, ON_TRACK when some work is done, else keeps the
- * current planned/at-risk value. Pure and side-effect free.
- */
-export function recomputeMilestoneStatus(
-  current: MilestoneStatus,
-  completion: number,
-  dueDate: Date,
-  now: Date,
-): MilestoneStatus {
-  if (completion >= 100) {
-    return MilestoneStatus.DONE;
-  }
-  if (dueDate.getTime() < now.getTime()) {
-    return MilestoneStatus.AT_RISK;
-  }
-  if (completion > 0) {
-    return MilestoneStatus.ON_TRACK;
-  }
-  return current;
-}
-
-/**
  * Performs a single planned action inside a transaction. Throws on failure so the
  * caller can mark the run FAILED. `actorUserId` is only required by
  * WRITE_AUDIT_EVENT (it must reference an active member of the tenant).
@@ -121,6 +98,7 @@ async function performAction(
   tenantId: string,
   actorUserId: string | null,
   action: PlannedAction,
+  now = new Date(),
 ): Promise<void> {
   if (action.kind === "NOTIFY_MANAGER") {
     const recipients = await resolveManagerRecipients(tx, tenantId);
@@ -173,7 +151,7 @@ async function performAction(
       milestone.status,
       completion,
       milestone.dueDate,
-      new Date(),
+      now,
     );
 
     if (nextStatus !== milestone.status) {
@@ -632,4 +610,32 @@ export async function runScheduledAutomations(
   }
 
   return summary;
+}
+
+/** Task-status effects share the caller's mutation transaction. Unlike scheduled
+ * health narration these actions are entirely deterministic, so no provider call
+ * occurs while a database connection is held. Errors intentionally roll back. */
+export async function runTaskStatusAutomationsInTransaction(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  actorUserId: string,
+  event: Extract<AutomationEvent, { kind: "TASK_STATUS_CHANGED" }>,
+  now: Date,
+) {
+  const rules = await tx.automationRule.findMany({
+    where: { organizationId: tenantId, enabled: true, trigger: "TASK_STATUS_CHANGED" },
+    select: { id: true, trigger: true, action: true, condition: true },
+    orderBy: { id: "asc" },
+  });
+  for (const rule of rules) {
+    const plan = planAutomation(rule, event);
+    if (!plan.fires || !plan.conditionMet || !plan.actions.length) continue;
+    const claim = await tx.automationRun.createMany({
+      data: [{ organizationId: tenantId, ruleId: rule.id, dedupeKey: plan.dedupeKey, status: "SUCCESS", entityType: plan.entityType || null, entityId: plan.entityId || null }],
+      skipDuplicates: true,
+    });
+    if (!claim.count) continue;
+    for (const action of plan.actions) await performAction(tx, tenantId, actorUserId, action, now);
+    await tx.automationRule.updateMany({ where: { id: rule.id, organizationId: tenantId }, data: { runsThisMonth: { increment: 1 }, lastRunAt: now } });
+  }
 }

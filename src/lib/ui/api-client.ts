@@ -359,6 +359,8 @@ export type SimulateResult =
        * server, never from anything the client supplied.
        */
       snapshotToken: string;
+      proposalToken: string;
+      reviewedAt: string;
     }
   | {
       status: "needs_clarification";

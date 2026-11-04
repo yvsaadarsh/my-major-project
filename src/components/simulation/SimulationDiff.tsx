@@ -67,7 +67,7 @@ export function SimulationResultPanel({
   onApply,
   onDiscard,
 }: SimulationResultPanelProps) {
-  const canApply = can(role, "projects:apply");
+  const canApply = can(role, "projects:apply") && (result.status !== "simulated" || result.change.type !== "task_remove" || can(role, "tasks:delete"));
 
   // ── Clarification branch ──────────────────────────────────────────────────
   if (result.status === "needs_clarification") {

@@ -66,15 +66,15 @@ function guard(name: TableName, op: "create" | "updateMany" | "deleteMany") {
 }
 
 const table = (name: TableName) => ({
-  async findFirst({ where }: Args = {}) { return __store[name].find((r) => matches(r, where)) ?? null; },
+  async findFirst({ where }: Args = {}) { return structuredClone(__store[name].find((r) => matches(r, where)) ?? null); },
   async findFirstOrThrow({ where }: Args = {}) {
     const row = __store[name].find((r) => matches(r, where));
     if (!row) throw new Error(`${name}.findFirstOrThrow: no row matched`);
-    return row;
+    return structuredClone(row);
   },
   async findMany({ where, take }: Args = {}) {
     const rows = __store[name].filter((r) => matches(r, where));
-    return take ? rows.slice(0, take) : rows;
+    return structuredClone(take ? rows.slice(0, take) : rows);
   },
   async count({ where }: Args = {}) { return __store[name].filter((r) => matches(r, where)).length; },
 
@@ -164,6 +164,8 @@ function dependencyTable() {
 }
 
 export const prisma = {
+  async $queryRaw() { return []; },
+  async $executeRaw() { return 1; },
   project: table("project"), milestone: table("milestone"), task: table("task"),
   activityLog: table("activityLog"), taskDependency: dependencyTable(),
   automationRule: table("automationRule"),

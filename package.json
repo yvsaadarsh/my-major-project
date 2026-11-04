@@ -10,7 +10,7 @@
     "postinstall": "prisma generate",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test:domain": "node --experimental-strip-types scripts/test-auth-policy.ts && node --experimental-strip-types scripts/test-security-headers.ts && tsx scripts/test-intelligence.ts && tsx scripts/test-narrative.ts && tsx scripts/test-parse-helpers.ts && tsx scripts/test-notification-narrator.ts",
+    "test:domain": "node --experimental-strip-types scripts/test-auth-policy.ts && node --experimental-strip-types scripts/test-security-headers.ts && tsx scripts/test-intelligence.ts && tsx scripts/test-narrative.ts && tsx scripts/test-parse-helpers.ts && tsx scripts/test-notification-narrator.ts && tsx scripts/test-simulation-domain.ts",
     "test:ai": "tsx --tsconfig tsconfig.test.json scripts/test-ai-routes.ts",
     "test:ai:client": "tsx scripts/test-ai-client.ts",
     "test:ai:live": "tsx scripts/test-ai-live.ts",
@@ -23,7 +23,8 @@
     "db:studio": "prisma studio",
     "test:e2e": "playwright test",
     "test:ui": "tsx scripts/test-ui.ts",
-    "test:core:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-core-postgres.ts"
+    "test:core:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-core-postgres.ts",
+    "test:simulation:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-simulation-postgres.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

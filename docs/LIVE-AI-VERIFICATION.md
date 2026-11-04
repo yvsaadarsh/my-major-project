@@ -317,3 +317,20 @@ rm -f cj.txt           # remove the cookie jar
 Never commit `.env` or paste the key into chat, a PR, or logs. Do not run any of
 the writing steps against a database whose disposability you did not confirm in
 step 2.
+
+
+## Phase 3 protocol note (2026-11-04)
+
+Simulation can now run with no Gemini configuration, returning **fallback**
+interpretation/narration and a deterministic diff. HTTP 200 alone is therefore
+never live-provider evidence. The live harness still requires real Gemini
+provenance for its live checks; it was updated for the proposal protocol but was
+**not executed during Phase 3**.
+
+Apply must echo `proposalToken`, `snapshotToken` and the validated `change` from
+one successful simulation. A locally computed digest is no longer sufficient.
+Stale state returns 409; successful consumption cannot be replayed, even after
+restoring prior state. For an unconsumed proposal, restoring the exact reviewed
+content can make it valid again within its 15-minute window. Do not call Gemini
+merely to test these deterministic guards: use `test:simulation:postgres` with a
+verified new disposable PostgreSQL database as documented in the Phase 3 report.

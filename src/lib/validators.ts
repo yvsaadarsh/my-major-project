@@ -385,14 +385,9 @@ export const simulationRequestSchema = z.object({
   snapshotToken: z.string().min(1).max(100).optional(),
 });
 
-/** POST /api/v1/intelligence/projects/:id/apply */
+/** Apply requires both the state digest and the signed reviewed proposal. */
 export const applySimulationSchema = z.object({
   change: simulationChangeSchema,
-  /**
-   * The token returned by simulate — a fingerprint of the state the proposal
-   * was reviewed against. Apply recomputes it from the live database inside its
-   * transaction and rejects a mismatch with 409, which also makes each
-   * proposal single-use: applying it changes the state it fingerprints.
-   */
   snapshotToken: z.string().min(1).max(100),
+  proposalToken: z.string().min(1).max(16000),
 });

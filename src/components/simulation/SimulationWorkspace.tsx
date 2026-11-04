@@ -555,6 +555,7 @@ export function SimulationWorkspace({
           body: {
             change: pendingChange,
             snapshotToken: simResult.snapshotToken,
+            proposalToken: simResult.proposalToken,
           },
         },
       );

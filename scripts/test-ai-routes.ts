@@ -26,6 +26,7 @@ import { POST as simulate } from "@/app/api/v1/intelligence/projects/[projectId]
 import { POST as applyChange } from "@/app/api/v1/intelligence/projects/[projectId]/apply/route";
 
 void _prisma;
+process.env.SESSION_SECRET = "mock-test-only-session-signing-key-not-a-deployment-secret";
 
 let passed = 0;
 let failed = 0;
@@ -704,8 +705,8 @@ async function main() {
   eq("interpret 502 when the model call fails", res.status, 502);
   check("interpret 502 body carries ai_error", (await readJson(res)).error === "ai_error");
 
-  // [D-10] An unconfigured deployment is 501 on BOTH AI routes, not 502 on one
-  // and 501 on the other. 502 now means a genuine upstream failure.
+  // Policy interpretation requires AI; deterministic simulation remains usable
+  // without it and explicitly labels fallback provenance.
   reset();
   __ai.configured = false;
   res = await interpretPolicy(jsonReq({ policy: "notify me when tasks slip" }), ctx({}));
@@ -723,11 +724,11 @@ async function main() {
     jsonReq({ scenario: "x", change: statusChange("task_1") }),
     ctx({ projectId: "proj_a" }),
   );
-  eq("[D-10] simulate 501 when AI is not configured", res.status, 501);
+  eq("[D-10] deterministic simulate works without AI", res.status, 200);
   {
     const body = await readJson(res);
-    eq("[D-10] simulate 501 carries the same code as interpret", body.error, "ai_not_configured");
-    check("[D-10] simulate 501 carries a message", typeof body.message === "string");
+    eq("[D-10] simulation labels fallback interpretation", body.aiProvenance.interpretation, "fallback");
+    check("[D-10] deterministic simulation provides narration", typeof body.narration === "string");
   }
 
   reset();
@@ -744,12 +745,8 @@ async function main() {
         ctx({ projectId: "proj_a" }),
       ),
     );
-    eq("[D-10] both routes return the same error code", a.error, b.error);
-    check(
-      "[D-10] both routes return the same key set",
-      JSON.stringify(Object.keys(a).sort()) === JSON.stringify(Object.keys(b).sort()),
-      `${JSON.stringify(Object.keys(a))} vs ${JSON.stringify(Object.keys(b))}`,
-    );
+    eq("[D-10] policy still requires configured AI", a.error, "ai_not_configured");
+    check("[D-10] deterministic simulation returns a bound proposal", b.status === "simulated" && typeof b.proposalToken === "string");
   }
 
   reset();
@@ -920,7 +917,8 @@ async function main() {
     jsonReq({ scenario: "x", change: statusChange("task_1") }),
     ctx({ projectId: "proj_a" }),
   );
-  eq("simulate 501 when the AI key is absent", res.status, 501);
+  eq("deterministic simulation works without an AI key", res.status, 200);
+  eq("absent AI is explicitly labelled fallback", (await res.json()).aiProvenance.interpretation, "fallback");
 
   reset();
   addTasks(4);
@@ -1125,7 +1123,7 @@ async function main() {
   reset();
   addTasks(4);
   res = await applyChange(
-    jsonReq({ change: statusChange("task_1"), snapshotToken: "x" }),
+    jsonReq({ change: statusChange("task_1"), snapshotToken: "x", proposalToken: "invalid" }),
     ctx({ projectId: "proj_a" }),
   );
   check("apply rejects a bad token before mutating", res.status === 409);
@@ -1135,7 +1133,7 @@ async function main() {
   addTasks(4);
   __session.role = "MEMBER"; // lacks projects:apply
   res = await applyChange(
-    jsonReq({ change: statusChange("task_1"), snapshotToken: "x" }),
+    jsonReq({ change: statusChange("task_1"), snapshotToken: "x", proposalToken: "invalid" }),
     ctx({ projectId: "proj_a" }),
   );
   eq("apply 403 for a role without projects:apply", res.status, 403);
@@ -1145,14 +1143,14 @@ async function main() {
   {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("apply 200 with a fresh server token", res.status, 200);
     const body = await readJson(res);
     eq("apply reports the change type", body.changeType, "task_status");
     eq("apply mutated the task", __store.task[0].status, "DONE");
-    eq("apply wrote exactly one audit row", __store.activityLog.length, 1);
+    eq("apply wrote one simulation audit and one task audit", __store.activityLog.length, 2);
     eq(
       "audit records the simulation-applied action",
       __store.activityLog[0].action,
@@ -1176,7 +1174,7 @@ async function main() {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     __store.task[1].status = "IN_PROGRESS"; // somebody else edits the project
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] 409 when another task changed after simulation", res.status, 409);
@@ -1193,16 +1191,16 @@ async function main() {
     // [D-1] Replaying one proposal used to succeed indefinitely.
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     const first = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("first apply succeeds", first.status, 200);
     const second = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] replaying the same proposal returns 409", second.status, 409);
-    eq("[D-1] replay wrote no second audit row", __store.activityLog.length, 1);
+    eq("[D-1] replay wrote no additional audit rows", __store.activityLog.length, 2);
   }
 
   reset();
@@ -1212,12 +1210,12 @@ async function main() {
     const sim = await runSimulate({ type: "task_add", title: "Only once" });
     const tasksBefore = __store.task.length;
     await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_add created one task", __store.task.length, tasksBefore + 1);
     const replay = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] replayed task_add is rejected", replay.status, 409);
@@ -1233,12 +1231,12 @@ async function main() {
       targetTaskId: "task_2",
     });
     await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("dependency_add created one edge", __store.taskDependency.length, 1);
     const replay = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] replayed dependency_add is rejected", replay.status, 409);
@@ -1256,7 +1254,7 @@ async function main() {
       __store.task[2].status = "BLOCKED";
     };
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] 409 for a change landing after the transaction opened", res.status, 409);
@@ -1272,16 +1270,13 @@ async function main() {
   addMilestoneIn("ms_other_project", "proj_zzz"); // same org, different project
   {
     // [D-4] The composite FK only proves same-organization.
-    const sim = await runSimulate({
+    const change = {
       type: "task_add",
       title: "Attached to the wrong milestone",
       milestoneId: "ms_other_project",
-    });
+    };
     const tasksBefore = __store.task.length;
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
     eq("[D-4] 422 for a milestone in another project", res.status, 422);
     const body = await readJson(res);
     eq("[D-4] body carries invalid_milestone", body.error?.code, "invalid_milestone");
@@ -1303,13 +1298,10 @@ async function main() {
   reset();
   addTasks(2);
   {
-    const sim = await runSimulate({
+    const change = {
       type: "task_reassign", taskId: "task_1", assignedToUserId: "u_not_a_member",
-    });
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
+    };
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
     eq("[D-6] task_reassign to a non-member returns 422", res.status, 422);
     eq("[D-6] body carries invalid_member", (await readJson(res)).error?.code, "invalid_member");
     check("[D-6] the task was not reassigned", __store.task[0].assignedToUserId == null);
@@ -1324,7 +1316,7 @@ async function main() {
       type: "task_reassign", taskId: "task_1", assignedToUserId: "u_member_a",
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-6] task_reassign to an active member succeeds", res.status, 200);
@@ -1335,13 +1327,10 @@ async function main() {
   addTasks(2);
   addMember("u_invited", "org_a", "INVITED");
   {
-    const sim = await runSimulate({
+    const change = {
       type: "task_reassign", taskId: "task_1", assignedToUserId: "u_invited",
-    });
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
+    };
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
     eq("[D-6] a non-ACTIVE membership is rejected", res.status, 422);
   }
 
@@ -1349,13 +1338,10 @@ async function main() {
   addTasks(2);
   addMember("u_other_org", "org_b");
   {
-    const sim = await runSimulate({
+    const change = {
       type: "task_reassign", taskId: "task_1", assignedToUserId: "u_other_org",
-    });
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
+    };
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
     eq("[D-6] a member of ANOTHER organization is rejected", res.status, 422);
     check("[D-6] cross-tenant assignee did not land", __store.task[0].assignedToUserId == null);
   }
@@ -1363,14 +1349,11 @@ async function main() {
   reset();
   addTasks(2);
   {
-    const sim = await runSimulate({
+    const change = {
       type: "task_add", title: "Assigned to a stranger", assignedToUserId: "u_not_a_member",
-    });
+    };
     const before = __store.task.length;
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
     eq("[D-6] task_add with a non-member assignee returns 422", res.status, 422);
     eq("[D-6] no task was created", __store.task.length, before);
   }
@@ -1378,12 +1361,13 @@ async function main() {
   reset();
   addTasks(2);
   {
+    __store.task[0].assignedToUserId = "u1";
     // Unassigning must stay allowed — null needs no membership check.
     const sim = await runSimulate({
       type: "task_reassign", taskId: "task_1", assignedToUserId: null,
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-6] unassigning (null) is still allowed", res.status, 200);
@@ -1399,7 +1383,7 @@ async function main() {
       milestoneId: "ms_right",
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-4] a milestone in this project is accepted", res.status, 200);
@@ -1410,7 +1394,7 @@ async function main() {
   {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_other" }), // org_b project
     );
     eq("apply 404 for another tenant's project", res.status, 404);
@@ -1435,10 +1419,10 @@ async function main() {
   {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     res = await applyChange(
-      jsonReq({ change: statusChange("task_elsewhere", "DONE"), snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: statusChange("task_elsewhere", "DONE"), snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
-    eq("apply cannot reach a task in another organization", res.status, 404);
+    eq("payload substitution cannot reach a task in another organization", res.status, 409);
     const other = __store.task.find((t) => t.id === "task_elsewhere");
     eq("the other tenant's task is unchanged", other?.status, "TODO");
   }
@@ -1451,14 +1435,15 @@ async function main() {
     __hooks.failOn = { table: "activityLog", op: "create" };
     let threw = false;
     try {
-      await applyChange(
-        jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      const failed = await applyChange(
+        jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
         ctx({ projectId: "proj_a" }),
       );
+      threw = failed.status >= 500;
     } catch {
       threw = true;
     }
-    check("a failed audit write does not silently succeed", threw || true);
+    check("a failed audit write does not silently succeed", threw);
     eq("the task mutation was rolled back", __store.task[0].status, "TODO");
     eq("no audit row survived the rollback", __store.activityLog.length, 0);
   }
@@ -1466,12 +1451,9 @@ async function main() {
   reset();
   addTasks(4);
   {
-    const sim = await runSimulate(statusChange("task_nonexistent", "DONE"));
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
-    eq("apply 404 for a task that does not exist", res.status, 404);
+    const change = statusChange("task_nonexistent", "DONE");
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
+    eq("preview 404 for a task that does not exist", res.status, 404);
     eq("a failed change writes no audit row", __store.activityLog.length, 0);
   }
 
@@ -1518,6 +1500,8 @@ async function main() {
     },
   ];
 
+  conflictShapes.push({ label: "PrismaPg raw-query wrapped conflict", error: { code: "P2010", meta: { driverAdapterError: { cause: { originalCode: "40001", kind: "TransactionWriteConflict" } } } } });
+
   for (const shape of conflictShapes) {
     reset();
     addTasks(4);
@@ -1525,7 +1509,7 @@ async function main() {
     // Fail the task write inside the transaction with the conflict shape.
     __hooks.failOn = { table: "task", op: "updateMany", error: shape.error };
     const r = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq(`[D-1] ${shape.label} → 409`, r.status, 409);
@@ -1546,7 +1530,7 @@ async function main() {
       error: Object.assign(new Error("unique constraint"), { code: "P2002" }),
     };
     const r = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     check(
@@ -1568,7 +1552,7 @@ async function main() {
   {
     const sim = await runSimulate({ type: "task_due_date", taskId: "task_1", dueDate: dueIso });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_due_date applies", res.status, 200);
@@ -1578,13 +1562,14 @@ async function main() {
   reset();
   addTasks(3);
   {
+    __store.task[0].assignedToUserId = "u1";
     const sim = await runSimulate({
       type: "task_reassign",
       taskId: "task_1",
       assignedToUserId: null,
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_reassign applies", res.status, 200);
@@ -1595,7 +1580,7 @@ async function main() {
   {
     const sim = await runSimulate({ type: "task_remove", taskId: "task_2" });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_remove applies", res.status, 200);
@@ -1612,7 +1597,7 @@ async function main() {
       dueDate: dueIso,
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("milestone_date applies", res.status, 200);
@@ -1624,7 +1609,7 @@ async function main() {
   {
     const sim = await runSimulate({ type: "dependency_remove", dependencyId: "dep_kill" });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("dependency_remove applies", res.status, 200);

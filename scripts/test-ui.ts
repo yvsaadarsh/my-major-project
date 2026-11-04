@@ -214,12 +214,16 @@ async function main() {
     status: "simulated" as const, interpretedIntent: "Review task", narration: "Deterministic summary.",
     aiProvenance: {interpretation: "fallback" as const, narration: "fallback" as const},
     change: {type: "task_status" as const, taskId: "t", status: "DONE" as const},
-    changeDescription: {action: "Update task", fields: []}, snapshotToken: "token",
+    changeDescription: {action: "Update task", fields: []}, snapshotToken: "token", proposalToken: "signed-proposal", reviewedAt: "2026-11-04T00:00:00Z",
     diff: {baseline: {score: 80, band: "Healthy" as const}, modified: {score: 80, band: "Healthy" as const}, healthDelta: 0, severity: "none" as const, verdict: "safe" as const, bandChanged: false, affectedTaskCount: 1, signalChanges: []},
   };
   const panel = render(React.createElement(SimulationResultPanel, {result: simulation, role: "ADMIN", applying: false, applyError: null, staleError: null, onApply() {}, onDiscard() {}}));
   check(panel.queryByText("AI narration", {exact: true}) === null, "fallback never labeled AI narration");
   check(Boolean(panel.getByText("Deterministic summary — AI narration unavailable")), "fallback visibly explained");
+  cleanup();
+  const removal = { ...simulation, change: { type: "task_remove" as const, taskId: "t" } };
+  const managerRemoval = render(React.createElement(SimulationResultPanel, {result: removal, role: "MANAGER", applying: false, applyError: null, staleError: null, onApply() {}, onDiscard() {}}));
+  check(managerRemoval.queryByText("Apply change", {exact: true}) === null, "manager cannot apply task deletion via simulation");
   cleanup();
   console.log(`${passed} UI regression checks passed`);
 }

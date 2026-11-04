@@ -180,3 +180,26 @@ export function rankSearchResult(text: string, query: string) {
 
   return needle.split(/\s+/).reduce((total, part) => total + (haystack.includes(part) ? 14 : 0), 0);
 }
+
+/**
+ * Deterministic milestone status recompute from task completion. DONE at 100%;
+ * otherwise AT_RISK once past due, ON_TRACK when some work is done, else keeps the
+ * current planned/at-risk value. Pure and side-effect free.
+ */
+export function recomputeMilestoneStatus(
+  current: "PLANNED" | "ON_TRACK" | "AT_RISK" | "MISSED" | "DONE",
+  completion: number,
+  dueDate: Date,
+  now: Date,
+) {
+  if (completion >= 100) {
+    return "DONE";
+  }
+  if (dueDate.getTime() < now.getTime()) {
+    return "AT_RISK";
+  }
+  if (completion > 0) {
+    return "ON_TRACK";
+  }
+  return current;
+}

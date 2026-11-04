@@ -258,3 +258,25 @@ Prisma, authentication, JWTs, permissions or password hashing. See
 [Phase 2 report](PHASE-2-IMPLEMENTATION-REPORT.md) for evidence and limits.
 This does not certify all in-flight authorization changes, unrelated graph-write
 races, or simulation Apply; those are outside this focused patch.
+
+## Phase 3 proposal and mutation integrity
+
+Simulation approval now uses a purpose-separated HMAC over the exact reviewed
+change and its tenant/project/reviewer context, plus a 15-minute expiry. The
+state digest is not a cryptographic authorization credential. Apply requires
+server permissions independently, including ordinary `tasks:delete` permission
+for task removal; a manager's simulation permission cannot bypass that rule.
+
+One-time consumption uses the existing audit primary key inside the mutation
+transaction. Do not delete consumption records while their signed tokens can
+still be valid. Required task-status automations now share the ordinary/Apply
+transaction; a persistence failure rolls back their claims and effects as well
+as the task and audit. Scheduled health narration retains its separate existing
+behavior. No provider requests occur in the task mutation transaction.
+
+The protocol protects one successful consumption per token, including after a
+return to prior state. An **unconsumed** token can still match identical restored
+content during its validity window; this is content-based concurrency, not an
+append-only revision counter. Every Apply revalidates the current relevant
+state and business rules. Full details and test boundaries are in the
+[Phase 3 report](PHASE-3-IMPLEMENTATION-REPORT.md).

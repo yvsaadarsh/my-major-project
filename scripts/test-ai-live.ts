@@ -37,7 +37,6 @@
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/generated/prisma/client";
-import { readSnapshotToken } from "@/lib/intelligence/snapshot-token";
 
 const BASE = process.env.LIVE_BASE ?? "http://127.0.0.1:3123";
 const LOGIN_EMAIL = process.env.LIVE_EMAIL ?? "ada@northwind.test";
@@ -333,10 +332,12 @@ async function main() {
   check("simulate returns 200", sim.status === 200, `got ${sim.status} ${JSON.stringify(sim.body).slice(0, 160)}`);
 
   let liveToken: string | null = null;
+  let liveProposal: string | null = null;
   let liveChange: unknown = null;
 
   if (sim.status === 200 && sim.body?.status === "simulated") {
     liveToken = sim.body.snapshotToken;
+    liveProposal = sim.body.proposalToken;
     liveChange = sim.body.change;
 
     check("status is 'simulated'", sim.body.status === "simulated");
@@ -415,7 +416,7 @@ async function main() {
   // ══ Apply, stale and replay, on disposable data ═══════════════════════════
   section("LIVE › Apply — from a live simulation, then stale and replay");
 
-  if (!liveToken || !liveChange) {
+  if (!liveToken || !liveChange || !liveProposal) {
     skip("apply / stale / replay", "no live simulated proposal to apply");
   } else {
     const auditBefore = await prisma.activityLog.count({
@@ -430,7 +431,7 @@ async function main() {
       data: { status: bystanderStatus === "TODO" ? "IN_PROGRESS" : "TODO" },
     });
     const stale = await call("POST", `/api/v1/intelligence/projects/${project.id}/apply`, cookie, {
-      change: liveChange, snapshotToken: liveToken,
+      change: liveChange, snapshotToken: liveToken, proposalToken: liveProposal,
     });
     check("stale proposal is rejected with 409", stale.status === 409, `got ${stale.status}`);
     check("stale rejection wrote no audit row",
@@ -439,10 +440,11 @@ async function main() {
       })) === auditBefore);
     await prisma.task.update({ where: { id: bystander.id }, data: { status: bystanderStatus } });
 
-    // Now a fresh token, derived server-side, and apply for real.
-    const fresh = await readSnapshotToken(prisma, org.id, project.id);
+    // The unconsumed reviewed proposal is valid again after restoring the
+    // exact relevant state. Never mint a replacement unsigned fingerprint.
+    const fresh = liveToken;
     const applied = await call("POST", `/api/v1/intelligence/projects/${project.id}/apply`, cookie, {
-      change: liveChange, snapshotToken: fresh,
+      change: liveChange, snapshotToken: fresh, proposalToken: liveProposal,
     });
     check("apply with a fresh token returns 200", applied.status === 200,
       `got ${applied.status} ${JSON.stringify(applied.body).slice(0, 160)}`);
@@ -457,7 +459,7 @@ async function main() {
         applied.body?.newSnapshotToken !== fresh);
 
       const replay = await call("POST", `/api/v1/intelligence/projects/${project.id}/apply`, cookie, {
-        change: liveChange, snapshotToken: fresh,
+        change: liveChange, snapshotToken: fresh, proposalToken: liveProposal,
       });
       check("replaying the same proposal returns 409", replay.status === 409, `got ${replay.status}`);
       check("replay added no further audit row",
