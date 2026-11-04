@@ -46,8 +46,8 @@ export const GET = withTenantGuard<{ projectId: string }>(
     const now = new Date();
 
     // 501 rather than 500: the server understood the request and the feature is
-    // simply not enabled here. The UI keys off this exact status to hide the
-    // section entirely, so AI stays optional.
+    // simply not enabled here. The UI shows the unconfigured state without
+    // blocking the independent deterministic analysis.
     if (!isAiConfigured()) {
       return json({ error: "AI not configured" }, 501);
     }
@@ -119,6 +119,7 @@ export const GET = withTenantGuard<{ projectId: string }>(
     let first: IteratorResult<string>;
     try {
       first = await iterator.next();
+      if (first.done) throw new Error("Empty AI output");
     } catch (error) {
       // `streamQuality` has already normalized this to a clean Error whose
       // message is safe to log but is still developer-facing, so it is logged
@@ -156,9 +157,7 @@ export const GET = withTenantGuard<{ projectId: string }>(
         }
       },
       async cancel() {
-        // The reader went away — browser tab closed, component unmounted, user
-        // navigated. Returning through the generator closes the upstream request
-        // so a cancelled brief stops billing rather than running to completion.
+        // Release the local iterator. Remote cancellation/billing is unverified.
         await iterator.return?.();
       },
     });

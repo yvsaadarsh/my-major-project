@@ -164,8 +164,26 @@ Non-negotiables:
 
 `GEMINI_QUALITY_MODEL` and `GEMINI_FAST_MODEL` override model selection.
 `GEMINI_TIMEOUT_MS` defaults to 30000; `GEMINI_RETRY_ATTEMPTS` defaults to 3,
-with a cap of 5. Streaming does not retry partial output. The live provider
-remains separately verifiable from injected-client and route-double tests.
+with a cap of 5; timeout is capped at 120000 ms. Only 408/500/502/503/504
+are eligible for SDK retries: 429 quota, 400 malformed requests and 401/403
+permission failures are not retried. Streaming always has one attempt and must
+produce meaningful text plus a STOP completion marker. Empty and interrupted
+output is unavailable, never successful prose. Simulation skips its narration
+call when its interpretation request fails, while retaining the deterministic
+diff and Phase 3 approval contract.
+
+Provider errors use fixed categories without raw upstream response/configuration
+text. Policy and task-drafting failures produce clear unavailable states with
+manual alternatives. Policy drafts must also satisfy the ordinary create
+schema and supported condition grammar; unsavable drafts are unavailable rather
+than presented for activation. Brief/forecast sections show missing-key and incomplete-
+output notices rather than silently disappearing; failed partial prose is
+cleared. New health-notification bodies explicitly distinguish AI-generated
+summaries from computed fallback summaries; existing rows are unchanged.
+
+The live provider remains separately verifiable from injected-client,
+intercepted-transport and route-double tests. Phase 4 makes no live-provider
+claim; see `PHASE-4-IMPLEMENTATION-REPORT.md`.
 
 Client data requests use `useApiQuery` on the main reporting/search surfaces:
 request keys include tenant/project context, loading is derived on key changes,

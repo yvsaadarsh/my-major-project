@@ -24,6 +24,7 @@ import { SectionCard } from "@/components/section-card";
 import { SimulationWorkspace } from "@/components/simulation/SimulationWorkspace";
 import { useApiQuery } from "@/lib/ui/use-api-query";
 import { useAuthSession } from "@/lib/ui/use-auth-session";
+import { AiUnavailableNotice } from "@/components/ai-unavailable-notice";
 import { useForecastStream } from "@/lib/ui/use-forecast-stream";
 import type {
   ApiBottleneck,
@@ -86,12 +87,10 @@ function formatDate(value: string | null): string {
 /**
  * Lifecycle of the AI brief.
  *
- * `hidden` is terminal and deliberately covers every failure — not configured
- * (501), upstream error, empty output. The brief is additive, so when it cannot
- * be produced the page simply does not mention it. A broken AI feature must
- * never make the deterministic analysis look broken.
+ * Unconfigured and failed prose remain visible as explicit unavailable states.
+ * Neither state changes the independent deterministic analysis.
  */
-type BriefState = "loading" | "streaming" | "done" | "hidden" | "unavailable";
+type BriefState = "loading" | "streaming" | "done" | "unconfigured" | "unavailable";
 
 /**
  * Streamed prose, split into paragraphs on blank lines.
@@ -196,8 +195,9 @@ export default function ProjectIntelligencePage() {
         );
 
         // 501 means AI is unconfigured. Other failures remain visible for retry.
+        if (controller.signal.aborted) return;
         if (!response.ok || !response.body) {
-          setBriefState(response.status === 501 ? "hidden" : "unavailable");
+          setBriefState(response.status === 501 ? "unconfigured" : "unavailable");
           return;
         }
 
@@ -212,12 +212,14 @@ export default function ProjectIntelligencePage() {
           if (done) {
             break;
           }
+          if (controller.signal.aborted) return;
           // `stream: true` so a multi-byte character split across two chunks is
           // not decoded into a replacement character.
           accumulated += decoder.decode(value, { stream: true });
           setBrief(accumulated);
         }
 
+        if (controller.signal.aborted) return;
         accumulated += decoder.decode();
         setBrief(accumulated);
         // An empty body means the stream failed before producing anything.
@@ -225,7 +227,7 @@ export default function ProjectIntelligencePage() {
       } catch {
         // Includes the abort below, where the component no longer exists and the
         // state setter is a no-op.
-        if (!controller.signal.aborted) setBriefState("unavailable");
+        if (!controller.signal.aborted) { setBrief(""); setBriefState("unavailable"); }
       }
     })();
 
@@ -373,7 +375,7 @@ export default function ProjectIntelligencePage() {
             failure; a distinct "not enough history" line when the project is too
             new or too small to project from.
           */}
-          {forecastState !== "hidden" && (
+          {(
             <div className="mt-6">
               <SectionCard>
                 <div className="flex flex-wrap items-center gap-2">
@@ -398,7 +400,7 @@ export default function ProjectIntelligencePage() {
                   aria-busy={forecastState === "loading" || forecastState === "streaming"}
                   aria-live="polite"
                 >
-                  {forecastState === "unavailable" ? <InlineError message="AI forecast could not complete. Use Refresh to retry." /> : forecastState === "insufficient" ? (
+                  {forecastState === "unavailable" || forecastState === "unconfigured" ? <AiUnavailableNotice configured={forecastState !== "unconfigured"} /> : forecastState === "insufficient" ? (
                     <p className="rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-sm text-slate-400">
                       Not enough history yet.
                     </p>
@@ -429,7 +431,7 @@ export default function ProjectIntelligencePage() {
             Visually distinct on purpose: a violet wash and a badge, so generated
             prose is never mistaken for the audited arithmetic underneath it.
           */}
-          {briefState !== "hidden" && (
+          {(
             <div className="mt-6">
               <section className="relative overflow-hidden rounded-[2rem] border border-violet-300/20 bg-violet-400/[0.05] p-5 soft-border backdrop-blur-xl">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -448,7 +450,7 @@ export default function ProjectIntelligencePage() {
                 </p>
 
                 <div className="mt-5" aria-busy={briefState === "loading" || briefState === "streaming"} aria-live="polite">
-                  {briefState === "unavailable" ? <InlineError message="AI brief could not complete. Use Refresh to retry." /> : brief.length === 0 ? <BriefSkeleton /> : <BriefBody text={brief} />}
+                  {briefState === "unavailable" || briefState === "unconfigured" ? <AiUnavailableNotice configured={briefState !== "unconfigured"} /> : brief.length === 0 ? <BriefSkeleton /> : <BriefBody text={brief} />}
                 </div>
 
                 {briefState === "streaming" && brief.length > 0 && (

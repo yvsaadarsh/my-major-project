@@ -262,11 +262,12 @@ async function runRulesAgainstEvent(
       let effectiveAction = action;
 
       if (action.kind === "NOTIFY_MANAGER" && narrate) {
+        effectiveAction = { ...action, body: `Computed summary (AI unavailable): ${action.body}` };
         try {
           const generated = await narrate();
 
           if (generated) {
-            effectiveAction = { ...action, body: generated };
+            effectiveAction = { ...action, body: `AI-generated summary: ${generated}` };
           }
         } catch (error) {
           // Logged, not rethrown. See the contract above.

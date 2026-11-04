@@ -46,7 +46,7 @@ export const POST = withTenantGuard(
     // 501, not 500: the request was understood, the feature is simply not
     // enabled here. The client hides the AI affordance on this exact status.
     if (!isAiConfigured()) {
-      return json({ error: "AI not configured" }, 501);
+      throw new ApiError(501, "ai_not_configured", "AI task drafting is unavailable. You can still create a task manually.");
     }
 
     const { text, projectId } = await parseJson(request, requestSchema);
@@ -75,18 +75,18 @@ export const POST = withTenantGuard(
       throw new ApiError(
         502,
         "ai_upstream_failed",
-        "The AI service could not be reached. Please try again.",
+        "AI task drafting is temporarily unavailable. You can still create a task manually.",
       );
     }
 
     const parsed = extractJsonObject(raw);
     const title = typeof parsed?.title === "string" ? parsed.title.trim() : "";
 
-    // The one hard requirement: a title. No title means the model did not
+    // Match the ordinary task-create title minimum. An unusable title means the model did not
     // produce a usable task, which is indistinguishable to the user from a
     // parse failure — both mean "try rephrasing".
-    if (!parsed || title.length === 0) {
-      return json({ error: "Could not parse task from that text" }, 422);
+    if (!parsed || title.length < 2) {
+      throw new ApiError(422, "ai_invalid_output", "AI returned an unusable task draft. Rephrase it or create a task manually.");
     }
 
     const result: ParsedTask = {

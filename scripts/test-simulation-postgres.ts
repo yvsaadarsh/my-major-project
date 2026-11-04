@@ -292,6 +292,61 @@ async function main() {
     const events = after.scheduleChanges;
     check(events.length === 2 && events[0].fromDueDate?.getTime() === f.tasks[0].dueDate!.getTime() && events[1].fromDueDate?.getTime() === events[0].toDueDate?.getTime(), "Concurrent date history chains from the committed predecessor");
   }
+  // Phase 4: real scheduled executor + persisted notification fallback. Only
+  // the SDK client is replaced; no provider network request is possible here.
+  const { runScheduledAutomations } = await import("../src/lib/automation/executor");
+  const { __setClientFactoryForTests } = await import("../src/lib/ai/client");
+  for (const generated of [false, true]) {
+    const f = await fixture();
+    const priorKey = process.env.GEMINI_API_KEY;
+    let providerRequests = 0;
+    const generatedText = "Reviewed has changed health; review the computed project signals.";
+    __setClientFactoryForTests(() => ({ models: {
+      generateContent() {
+        providerRequests++;
+        if (!generated) throw new Error("fake provider quota exhausted");
+        return { text: generatedText, candidates: [{ finishReason: "STOP" }] };
+      },
+      generateContentStream() { throw new Error("Unexpected stream in notification test"); },
+    } } as never));
+    process.env.GEMINI_API_KEY = "dummy-fixture-key-never-sent-to-provider";
+    try {
+      // Two matching rules share the same narrator; both claims persist, while
+      // recipient notification dedupe must still produce only one alert.
+      for (let i = 0; i < 2; i++) await db.automationRule.create({ data: {
+        organizationId: f.org.id, createdByUserId: f.user.id, name: `Health notification ${i}`,
+        trigger: "PROJECT_HEALTH_CHANGED", action: "NOTIFY_MANAGER", condition: "", enabled: true,
+      } });
+      // Establish the actual executor's baseline before forcing a transition.
+      await runScheduledAutomations(db, f.org.id);
+      check(providerRequests === 0, "Health baseline observation does not call the provider");
+      const observed = await db.project.findFirstOrThrow({ where: { id: f.project.id, organizationId: f.org.id } });
+      assert.ok(observed.lastHealthBand);
+      const previousBand = observed.lastHealthBand === "Healthy" ? "Critical" : "Healthy";
+      await db.project.update({ where: { id: f.project.id }, data: { lastHealthBand: previousBand } });
+      const summary = await runScheduledAutomations(db, f.org.id);
+      const notifications = await other.notification.findMany({ where: { organizationId: f.org.id } });
+      check(summary.failed === 0 && notifications.length === 1 && notifications[0].recipientUserId === f.user.id,
+        `${generated ? "Generated" : "Fallback"} notification is delivered and persisted despite optional AI outcome`);
+      const expectedBody = generated
+        ? `AI-generated summary: ${generatedText}`
+        : `Computed summary (AI unavailable): "${f.project.name}" health is now ${observed.lastHealthBand} (was ${previousBand}).`;
+      check(notifications[0].body === expectedBody, `${generated ? "Generated" : "Fallback"} persisted notification has accurate source label and body`);
+      check(providerRequests === 1, "Multiple notification rules share one provider request, including failures");
+      check(await other.automationRun.count({ where: { organizationId: f.org.id, status: "SUCCESS" } }) === 2,
+        "Both deterministic notification rule runs remain successful");
+      await runScheduledAutomations(db, f.org.id);
+      // Even restoring the earlier band cannot revive an already-consumed rule
+      // claim for this destination band, or bill the narrator a second time.
+      await db.project.update({ where: { id: f.project.id }, data: { lastHealthBand: previousBand } });
+      await runScheduledAutomations(db, f.org.id);
+      check(providerRequests === 1 && await other.notification.count({ where: { organizationId: f.org.id } }) === 1,
+        "Scheduled replay dedupes notification and skips repeated provider requests");
+    } finally {
+      if (priorKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = priorKey;
+      __setClientFactoryForTests(null);
+    }
+  }
   console.log(`SIMULATION POSTGRES: ${checks} checks passed`);
 }
 main().finally(async () => {

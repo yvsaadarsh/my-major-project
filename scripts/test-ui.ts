@@ -225,6 +225,42 @@ async function main() {
   const managerRemoval = render(React.createElement(SimulationResultPanel, {result: removal, role: "MANAGER", applying: false, applyError: null, staleError: null, onApply() {}, onDiscard() {}}));
   check(managerRemoval.queryByText("Apply change", {exact: true}) === null, "manager cannot apply task deletion via simulation");
   cleanup();
+  const { AiUnavailableNotice } = await import("../src/components/ai-unavailable-notice");
+  for (const configured of [false, true]) {
+    const notice = render(React.createElement(AiUnavailableNotice, {configured}));
+    check(!!notice.getByRole("status"), "AI unavailable state has a visible status");
+    check(notice.container.textContent?.includes(configured ? "No generated result" : "not enabled"), "unavailable status distinguishes configuration and failed output");
+    check(notice.container.textContent?.includes("ordinary project tools remain available"), "unavailable AI preserves deterministic workflow guidance");
+    cleanup();
+  }
+  const {useForecastStream} = await import("../src/lib/ui/use-forecast-stream");
+  for (const status of [501, 502]) {
+    let requests = 0;
+    globalThis.fetch = (async () => { requests++; return new Response("{}", {status}); }) as typeof fetch;
+    const hook = renderHook(() => useForecastStream("p"));
+    await act(async () => {});
+    check(hook.result.current.state === (status === 501 ? "unconfigured" : "unavailable"), "forecast exposes unavailable state instead of hiding");
+    check(hook.result.current.forecast === "", "failed forecast has no generated text");
+    await act(async () => {});
+    check(requests === 1, "forecast failure does not automatically retry");
+    cleanup();
+  }
+  for (const text of ["", "  ", "AI forecast from supplied metrics"]) {
+    globalThis.fetch = (async () => new Response(text, {headers: {"content-type": "text/plain"}})) as typeof fetch;
+    const hook = renderHook(() => useForecastStream("p"));
+    await act(async () => {});
+    check(hook.result.current.state === (text.trim() ? "done" : "unavailable"), "empty and valid forecast completion states differ");
+    cleanup();
+  }
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  globalThis.fetch = (async () => new Response(new ReadableStream({start(c) {streamController = c;}}))) as typeof fetch;
+  const interrupted = renderHook(() => useForecastStream("p"));
+  await act(async () => {});
+  await act(async () => streamController.enqueue(new TextEncoder().encode("partial generated text")));
+  check(interrupted.result.current.state === "streaming", "partial text remains pending");
+  await act(async () => streamController.error(new Error("provider interrupted")));
+  check(interrupted.result.current.state === "unavailable" && interrupted.result.current.forecast === "", "interrupted forecast discards incomplete text");
+  cleanup();
   console.log(`${passed} UI regression checks passed`);
 }
 main().catch((error) => {

@@ -19,6 +19,16 @@ procedure gets that evidence with the smallest, reproducible set of steps.
 
 ---
 
+## Current evidence boundary (Phase 4, 2026-11-04)
+
+Phase 4 used mocked provider failures, the real SDK with intercepted transport,
+and fresh local PostgreSQL regression tests. **No live Gemini calls were made.**
+Earlier model/rehearsal results below remain historical evidence for the commits
+and configuration they exercised; they do not establish live success on Phase 4.
+The procedure below is for a separately authorized future live run, not a task
+performed during this phase. See `PHASE-4-IMPLEMENTATION-REPORT.md` for current
+reliability tests and limitations.
+
 ## Cloud execution
 
 The Codex cloud environment can run the same TypeScript live suite directly;
@@ -227,40 +237,37 @@ curl -s -b cj.txt "$BASE/api/v1/intelligence/projects/$PID/forecast"
 **7. Smart notification narration** — requires a precondition the seed does NOT
 provide. Verified against the code: the narrator (`healthChangeNarrator`) only
 runs inside `runScheduledAutomations` when **an enabled `PROJECT_HEALTH_CHANGED`
-rule exists** and a project's computed health differs from the "Healthy"
-baseline. The seed creates only enabled `TASK_OVERDUE` / `TASK_STATUS_CHANGED`
-rules, so you must create and activate a health rule first (two steps, per D-8:
-create saves **disabled**, then PATCH activates — payloads verified against
-`automationRuleCreateSchema` / `automationRuleUpdateSchema`):
+rule exists** and a project's computed health differs from its previously recorded
+health band. An initial observation establishes a baseline without notifying. The seed creates only enabled `TASK_OVERDUE` / `TASK_STATUS_CHANGED`
+rules. **The previous natural-language condition example was not executable**:
+conditions must use the engine DSL, and health transitions have no task-field
+condition context. The ordinary create API currently requires a nonempty
+condition, so it cannot create the unconditional health rule this test needs.
+Record this setup path as **BLOCKED** rather than using an invalid condition.
 
-```bash
-# a) create (saved DISABLED by D-8) — note the returned rule id
-RID=$(curl -s -b cj.txt -X POST "$BASE/api/v1/automations" -H 'content-type: application/json' \
-  -d '{"name":"Live health check","trigger":"PROJECT_HEALTH_CHANGED","action":"NOTIFY_MANAGER","condition":"when project health drops below healthy"}' \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
-# b) activate it (explicit PATCH; writes an automation.updated audit row)
-curl -s -b cj.txt -X PATCH "$BASE/api/v1/automations/$RID" -H 'content-type: application/json' -d '{"enabled":true}' >/dev/null
-# c) run the automations (the seed has overdue/blocked tasks, so some project is non-Healthy)
-curl -s -b cj.txt -X POST "$BASE/api/v1/automations/run" -H 'content-type: application/json' -d '{}'
-# d) inspect the newest notification body:
-curl -s -b cj.txt "$BASE/api/v1/notifications"
-```
-- **PASS (real AI):** a health-change notification whose body is a fluent,
-  context-specific sentence (naming the project / band / score) — *distinct from*
-  the deterministic template `planAutomation` emits. Corroborate with the
-  session's interpret‑200 (step 4), which already proved the model is reachable.
+Phase 4 verifies this executor path locally by directly creating an explicitly
+isolated test fixture with an empty condition and forcing a recorded band
+transition; its SDK client is fake, so that is **not live verification**. A future
+live run needs a separately reviewed disposable fixture/precondition. Do not
+create it in a review or production database or bypass normal user approval.
+
+- **PASS (real AI):** a newly created health-change notification associated with
+  this run and prefixed `AI-generated summary:`. Corroborate with evidence of a
+  successful real provider completion for that transition. Fluent prose or an
+  unrelated successful interpretation request alone does not establish provenance.
 - **Fallback (NOT real AI):** when the narrator can't reach the model it resolves
-  to `null` and the **deterministic** body is used — a safe, templated sentence.
+  to `null` and the **deterministic** body is used, prefixed `Computed summary (AI unavailable):`.
   Do not record this as real-AI.
-- **WRITE EFFECTS:** this creates a rule and may insert notifications/audit rows
-  on the disposable DB. Re-seed to reset (see Cleanup).
+- **WRITE EFFECTS:** a future isolated fixture/run may insert rules, notifications
+  and audit rows. Remove only its disposable resources after collecting evidence.
 
 **Streamed features (4–6) — objective evidence:** `narrative`, `forecast` and
 `retrospective` stream model prose. When Gemini is unreachable the route emits
-**no prose** (empty body / dropped section / `501`), so **receiving substantive
-streamed text is itself the positive signal** — it cannot come from a fallback
-(there is none that produces prose). Treat the absence of a `could not reach
-Gemini` log line only as a secondary cross-check.
+**no completed prose** (501, 502 or a rejected stream body). A live PASS
+requires substantive text **and successful completion of the entire body**.
+Partial text followed by failure is not a completed response. There is no prose
+fallback; the UI shows an unavailable notice while computed project data remains
+available. Absence of a log error is not evidence of success.
 
 ---
 
@@ -272,19 +279,24 @@ Only two route shapes can *prove* a real model response:
 | Route shape | Features | Proof of real AI |
 | --- | --- | --- |
 | **No fallback** (returns `502` when the model is unreachable) | Policy Studio `interpret`, task `parse-task` | **`200` with the required fields** (`draft.trigger`+`draft.action` from the supported enums / a non-empty `title`) — a fallback cannot produce it → **PASS (real)** |
-| **502-not-prose on failure** | `narrative`, `forecast`, `retrospective` | **`200` with substantive streamed prose** — failure yields `502`, never canned prose → **PASS (real)** |
+| **502-not-prose on failure** | `narrative`, `forecast`, `retrospective` | **`200` with substantive prose and a successfully completed body** — initial failures yield 502; mid-stream failure rejects the body → **PASS (real)** |
 | **Explicit provenance with deterministic fallback** | What-If Simulation | Require both `aiProvenance.interpretation` and `aiProvenance.narration` to be `gemini`. The simulation diff is a separate deterministic check. Any `fallback` value fails live provenance. |
-| **Has an unmarked deterministic fallback** | Smart notification body | `200` alone is UNVERIFIED. Confirm the notification belongs to the tested health transition and differs from the deterministic template; corroborate with completion metadata. |
+| **Explicitly marked fallback for new notifications** | Smart notification body | `200` alone is UNVERIFIED. Require a new `AI-generated summary:` body belonging to the tested transition and corroborating real-provider evidence. Old unmarked rows cannot prove provenance. |
 
-Error taxonomy (the client normalizes each to a distinct message):
+Current adapter diagnostics are fixed categories and deliberately omit raw provider
+responses. They are operator clues, not proof of the underlying network cause:
 
-| Message | Meaning | Verdict |
-| --- | --- | --- |
-| `could not reach Gemini` / DNS `ENOTFOUND` / proxy `403` | egress denied | **BLOCKED (network)** — not a key/code fault |
-| `rejected the API key (401/403)` | bad/unauthorized key | **FAIL (authentication)** |
-| `Gemini API error 404 … model` / `ACCESS_TOKEN_TYPE_UNSUPPORTED` | model not granted to this key/project | **FAIL (model-access)** |
-| `rate limited (429) after retries` | quota/rate | **FAIL (quota)** |
-| `timed out after N ms` | deadline hit | raise `GEMINI_TIMEOUT_MS` / investigate latency |
+| Diagnostic category | Meaning and next check |
+| --- | --- |
+| `Could not reach the AI provider` | Network failure; inspect platform egress/DNS evidence before classifying BLOCKED. |
+| `Provider rejected the API key or permission` | Authentication/authorization failure; verify the secure binding and provider access without printing credentials. |
+| `Provider rejected the request` | Non-retryable provider rejection, including bad request or unavailable model. Inspect safe provider-side metadata; the browser receives no raw response. |
+| `Provider rate limited the request (429). No quota retry performed.` | Quota/rate failure; stop calls and wait for recovery rather than repeatedly testing. |
+| `AI request timed out or was cancelled` | Deadline/cancellation; distinguish explicit cancellation from latency. |
+| `Provider service error; retryable after recovery` | Provider 5xx; bounded SDK retry may have been attempted for non-streaming calls. |
+
+Historical logs may contain older diagnostic wording. Do not alter model defaults
+or treat a network error as proof that a key/model is invalid.
 
 Models: `gemini-3.8-flash` (default for both quality/streamed and fast/structured),
 overridable via `GEMINI_QUALITY_MODEL`/`GEMINI_FAST_MODEL`. Total output budgets
@@ -295,7 +307,10 @@ mid-stream failure aborts the response body instead of cleanly closing it.
 For simulation, require `aiProvenance.interpretation` and
 `aiProvenance.narration` both equal `gemini`; fallbacks are never live PASS.
 Reliability:
-`GEMINI_TIMEOUT_MS` (30000), `GEMINI_RETRY_ATTEMPTS` (3; transient 408/429/5xx only).
+`GEMINI_TIMEOUT_MS` (30000, capped at 120000), `GEMINI_RETRY_ATTEMPTS`
+(3 total attempts, capped at 5; only 408/500/502/503/504). Quota 429 is never
+retried automatically. Streaming has one attempt and empty/whitespace-only
+completed output is rejected.
 
 **Record live AI as PASS only where the route contract proves provenance (rows 1–2
 above). Never mark a deterministic fallback, a cached/generic body, or a bare

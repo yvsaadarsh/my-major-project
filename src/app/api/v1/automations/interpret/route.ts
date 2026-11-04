@@ -38,10 +38,11 @@ import { withTenantGuard } from "@/lib/api/tenant-guard";
 import { isAiConfigured } from "@/lib/ai";
 import { interpretAutomationPolicy } from "@/lib/ai/automation-policy";
 import { prisma } from "@/lib/db";
+import { parseCondition } from "@/lib/domain/automation-engine";
 import type { AutomationRuleLike } from "@/lib/domain/automation-engine";
 import { findConflicts } from "@/lib/domain/policy-conflict";
 import { Permission } from "@/lib/rbac";
-import { policyInterpretRequestSchema } from "@/lib/validators";
+import { automationRuleCreateSchema, policyInterpretRequestSchema } from "@/lib/validators";
 
 export const POST = withTenantGuard(
   Permission.AutomationsManage,
@@ -94,6 +95,13 @@ export const POST = withTenantGuard(
 
     // interpretation.status === "ok" — we have a validated draft rule
     const draft = interpretation.rule;
+    // A syntactically valid JSON shape is not necessarily executable or savable.
+    // Never send parser diagnostics to the browser: they echo generated text.
+    if (!automationRuleCreateSchema.safeParse(draft).success ||
+        parseCondition(draft.condition).error ||
+        (draft.trigger === "PROJECT_HEALTH_CHANGED" && draft.condition.trim())) {
+      return json({ error: "ai_error", message: "AI returned an invalid rule draft. No rule was created. Rephrase it or use the manual form." }, 502);
+    }
 
     // ── 4. Load existing enabled rules for this tenant ──────────────────────
     // organizationId is always from the verified session — never from the

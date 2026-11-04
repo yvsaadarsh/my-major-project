@@ -29,11 +29,11 @@ import {
 const interpretResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("simulated"),
-    interpretedIntent: z.string().min(1).max(400),
+    interpretedIntent: z.string().trim().min(1).max(400),
   }),
   z.object({
     status: z.literal("needs_clarification"),
-    clarificationQuestion: z.string().min(1).max(400),
+    clarificationQuestion: z.string().trim().min(1).max(400),
   }),
 ]);
 
@@ -94,7 +94,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
 
     // ── 3. AI Call 1 — interpret the scenario ────────────────────────────────
     //
-    // Haiku is fast enough to sit on the request path. The model output is
+    // The fast model is quick enough to sit on the request path. The model output is
     // Zod-validated before any logic branches on it, so a hallucinated field
     // cannot affect downstream behaviour.
     // The structured change is included, not just its type: without the target
@@ -115,6 +115,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
     });
 
     let interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
+    let interpretationRequestFailed = false;
     const aiProvenance = { interpretation: "fallback", narration: "fallback" };
 
     if (isAiConfigured()) try {
@@ -137,7 +138,8 @@ export const POST = withTenantGuard<{ projectId: string }>(
     } catch (error) {
       // Call 1 failure is non-fatal: we can still run the deterministic engine
       // and return a result with a fallback narration.
-      console.error("[simulate] Call 1 (interpret) failed", error instanceof SyntaxError ? "Malformed model JSON" : error);
+      interpretationRequestFailed = !(error instanceof SyntaxError);
+      console.error("[simulate] AI interpretation unavailable");
       interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
     }
 
@@ -148,7 +150,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
 
     // ── 5. AI Call 2 — narrate the diff ──────────────────────────────────────
     //
-    // Quality model (Sonnet) for prose. Buffered — the client needs the full
+    // Quality model for prose. Buffered — the client needs the full
     // JSON (diff + narration) before it can render the Decision Center.
     // Falls back to a deterministic summary if the upstream call fails.
     let narration = deterministicNarration(interpretedIntent, change.type, diff.healthDelta, diff.severity, diff.verdict);
@@ -174,7 +176,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
       signalChanges: diff.signalChanges,
     });
 
-    if (isAiConfigured()) try {
+    if (isAiConfigured() && !interpretationRequestFailed) try {
       narration = await collectStream(
         streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage),
       );
@@ -188,10 +190,10 @@ export const POST = withTenantGuard<{ projectId: string }>(
           diff.verdict,
         );
       }
-    } catch (error) {
+    } catch {
       // PDF plan: "Narration fallback if Call 2 fails — return deterministic
       // diff with fallback text." Simulation result is still valid and usable.
-      console.error("[simulate] Call 2 (narrate) failed", error);
+      console.error("[simulate] AI narration unavailable");
       narration = deterministicNarration(
         interpretedIntent,
         change.type,

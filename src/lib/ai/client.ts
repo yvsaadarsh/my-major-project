@@ -18,7 +18,7 @@
  * hand-rolled second retry layer — that would multiply attempts):
  *   - `httpOptions.timeout` caps each request (env `GEMINI_TIMEOUT_MS`).
  *   - `httpOptions.retryOptions` retries ONLY transient failures (timeout 408,
- *     rate limit 429, transient 5xx) a small, bounded number of times with the
+ *     transient 5xx; never quota 429) a small, bounded number of times with the
  *     SDK's exponential backoff. Malformed (400) and auth/permission (401/403)
  *     failures are never retried. Streaming disables retries so a partially
  *     emitted response is never duplicated.
@@ -47,11 +47,11 @@ const FAST_MAX_TOKENS = Math.min(positiveIntEnv("GEMINI_FAST_MAX_TOKENS", 512), 
 
 function positiveIntEnv(name: string, fallback: number): number {
   const n = Number(process.env[name]);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  return Number.isFinite(n) && n > 0 ? Math.max(1, Math.floor(n)) : fallback;
 }
 
 /** Per-request timeout in milliseconds. Bounded; env-overridable. */
-export const REQUEST_TIMEOUT_MS = positiveIntEnv("GEMINI_TIMEOUT_MS", 30_000);
+export const REQUEST_TIMEOUT_MS = Math.min(positiveIntEnv("GEMINI_TIMEOUT_MS", 30_000), 120_000);
 
 /**
  * Total attempts for a non-streaming call, INCLUDING the original (so 3 means
@@ -61,11 +61,11 @@ export const REQUEST_TIMEOUT_MS = positiveIntEnv("GEMINI_TIMEOUT_MS", 30_000);
 export const RETRY_ATTEMPTS = Math.min(positiveIntEnv("GEMINI_RETRY_ATTEMPTS", 3), 5);
 
 /**
- * The ONLY statuses worth retrying: request timeout, rate limit, and transient
+ * The ONLY statuses worth retrying: request timeout and transient
  * server errors. Deliberately excludes 400 (malformed — a retry repeats the
- * same bad request) and 401/403 (auth/permission — a retry cannot fix a key).
+ * same bad request), 401/403 (auth/permission), and 429 (quota needs recovery).
  */
-export const RETRYABLE_STATUS_CODES = [408, 429, 500, 502, 503, 504];
+export const RETRYABLE_STATUS_CODES = [408, 500, 502, 503, 504];
 
 /**
  * Cached across calls so we reuse the underlying connection pool. Built lazily:
@@ -123,71 +123,21 @@ export function buildHttpOptions(retry: boolean): {
   };
 }
 
-/**
- * Remove the API key from any text before it becomes an Error message. The SDK
- * puts the server's error string on `ApiError.message` (not our request body),
- * but a defence-in-depth scrub means a key can never reach a log line even if a
- * future SDK version echoes more.
- */
-function redactSecrets(text: string): string {
-  const key = process.env.GEMINI_API_KEY;
-  if (key && key.length >= 8 && text.includes(key)) {
-    return text.split(key).join("[redacted-key]");
-  }
-  return text;
-}
-
-/**
- * Normalize anything the SDK throws into a plain `Error` with a message that is
- * safe to log: a status code and the server's short message (scrubbed), never
- * the request body, the key, or the SDK's full error object.
- *
- * Developer-facing. Do not put it in an HTTP response body; throw `ApiError`
- * from the route handler instead.
- */
+/** Fixed diagnostic categories only: never retain provider response text,
+ * configuration, request content or nested causes in errors/logs. */
 export function toCleanError(error: unknown, operation: string): Error {
+  let category = "AI request failed.";
   if (error instanceof ApiError) {
-    const status = error.status ?? "unknown";
-    if (error.status === 401 || error.status === 403) {
-      return new Error(
-        `${operation} failed: Google rejected the API key (${status}). Check GEMINI_API_KEY.`,
-      );
-    }
-    if (error.status === 429) {
-      return new Error(
-        `${operation} failed: rate limited by Google (429) after retries. Retry later.`,
-      );
-    }
-    if (typeof error.status === "number" && error.status >= 500) {
-      return new Error(
-        `${operation} failed: Gemini service error (${status}) after retries. This is retryable.`,
-      );
-    }
-    return new Error(
-      `${operation} failed: Gemini API error ${status} — ${redactSecrets(error.message)}`,
-    );
+    if (error.status === 401 || error.status === 403) category = "Provider rejected the API key or permission.";
+    else if (error.status === 429) category = "Provider rate limited the request (429). No quota retry performed.";
+    else if (error.status >= 500) category = "Provider service error; retryable after recovery.";
+    else category = "Provider rejected the request.";
+  } else if (error instanceof Error) {
+    if (error.name === "AbortError" || /timed? ?out|deadline|abort/i.test(error.message)) category = "AI request timed out or was cancelled.";
+    else if (error.name === "TypeError" || /fetch failed|network|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(error.message)) category = "Could not reach the AI provider.";
   }
-
-  if (error instanceof Error) {
-    const msg = error.message || "";
-    // The SDK surfaces a deadline/cancellation as an AbortError or a timeout
-    // message. Distinguish it from an unreachable host so an operator knows
-    // whether to raise the timeout or fix egress.
-    if (error.name === "AbortError" || /timed? ?out|deadline|abort/i.test(msg)) {
-      return new Error(
-        `${operation} failed: Gemini request timed out after ${REQUEST_TIMEOUT_MS}ms.`,
-      );
-    }
-    if (
-      error.name === "TypeError" ||
-      /fetch failed|network|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(msg)
-    ) {
-      return new Error(`${operation} failed: could not reach Gemini. Check network egress.`);
-    }
-    return new Error(`${operation} failed: ${redactSecrets(msg)}`);
-  }
-
-  return new Error(`${operation} failed: unknown error`);
+  // Operation names come from this module, never from provider output.
+  return new Error(`${operation} failed: ${category}`);
 }
 
 /**
@@ -195,9 +145,8 @@ export function toCleanError(error: unknown, operation: string): Error {
  *
  * Bounded by `REQUEST_TIMEOUT_MS`; retries are disabled here so a partially
  * emitted response is never duplicated. Pass `options.signal` to cancel —
- * abandoning the `for await` (break / client disconnect) also closes the
- * upstream request via the generator's `return`, so a cancelled request stops
- * billing rather than running to completion.
+ * abandoning iteration returns the SDK iterator. Provider cancellation and
+ * billing cessation are not guaranteed by that local cleanup.
  *
  * Errors surface on the first `next()` that hits them, so wrap the `for await`,
  * not just the call that creates the iterable.
@@ -207,9 +156,8 @@ export async function* streamQuality(
   userPrompt: string,
   options?: { signal?: AbortSignal },
 ): AsyncIterable<string> {
-  const client = getClient();
-
   try {
+    const client = getClient();
     const stream = await client.models.generateContentStream({
       model: QUALITY_MODEL,
       contents: userPrompt,
@@ -222,6 +170,8 @@ export async function* streamQuality(
     });
 
     let completed = false;
+    let meaningful = false;
+    let pendingWhitespace = "";
     for await (const chunk of stream) {
       const reason = chunk.candidates?.[0]?.finishReason;
       if (reason && reason !== "STOP") {
@@ -229,8 +179,12 @@ export async function* streamQuality(
       }
       if (reason === "STOP") completed = true;
       const text = chunk.text;
-      if (text) yield text;
+      if (text) {
+        if (!meaningful && !text.trim()) pendingWhitespace += text;
+        else { meaningful = true; yield pendingWhitespace + text; pendingWhitespace = ""; }
+      }
     }
+    if (!meaningful) throw new Error("Empty AI response.");
     if (!completed) throw new Error("Gemini stream ended without a completion marker.");
   } catch (error) {
     throw toCleanError(error, "streamQuality");
@@ -250,9 +204,8 @@ export async function callFast(
   userPrompt: string,
   options?: { signal?: AbortSignal },
 ): Promise<string> {
-  const client = getClient();
-
   try {
+    const client = getClient();
     const response = await client.models.generateContent({
       model: FAST_MODEL,
       contents: userPrompt,

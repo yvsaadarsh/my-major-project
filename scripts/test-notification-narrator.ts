@@ -119,6 +119,14 @@ async function main() {
     check("over-long model output → null (no junk persisted)", r === null);
   }
 
+  {
+    let requests = 0;
+    __setClientFactoryForTests(() => ({models: {generateContent() { requests++; throw new Error("quota/provider unavailable"); }}} as never));
+    const narrate = healthChangeNarrator(ctx);
+    const results = await Promise.all([narrate(), narrate()]);
+    check("provider failure resolves to deterministic fallback", results.every(value => value === null));
+    check("failed narration is memoised without repeated requests", requests === 1);
+  }
   __setClientFactoryForTests(null);
   if (priorKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = priorKey;

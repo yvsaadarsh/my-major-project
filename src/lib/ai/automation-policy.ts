@@ -144,10 +144,10 @@ export async function interpretAutomationPolicy(
 
   try {
     rawText = await callFast(AUTOMATION_PARSE_SYSTEM, userMessage);
-  } catch (error) {
+  } catch {
     return {
       status: "ai_error",
-      reason: error instanceof Error ? error.message : "AI call failed.",
+      reason: "AI interpretation is temporarily unavailable. You can still create a rule manually.",
     };
   }
 
@@ -178,9 +178,7 @@ export async function interpretAutomationPolicy(
   if (!result.success) {
     return {
       status: "ai_error",
-      reason: `AI returned unexpected shape: ${result.error.issues
-        .map((i) => `${i.path.join(".")}: ${i.message}`)
-        .join("; ")}`,
+      reason: "AI returned invalid output. No rule was created. Rephrase the policy or create a rule manually.",
     };
   }
 

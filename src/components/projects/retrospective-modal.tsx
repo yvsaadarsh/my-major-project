@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { AiUnavailableNotice } from "@/components/ai-unavailable-notice";
 import { Sparkles, X } from "lucide-react";
 
 import { formatStatus, type Milestone } from "@/lib/ui/api-client";
@@ -54,6 +55,7 @@ export function RetrospectiveModal({
           { cache: "no-store", credentials: "include", signal: controller.signal },
         );
 
+        if (controller.signal.aborted) return;
         if (!response.ok || !response.body) {
           setState("unavailable");
           return;
@@ -70,19 +72,21 @@ export function RetrospectiveModal({
           if (done) {
             break;
           }
+          if (controller.signal.aborted) return;
           // `stream: true` so a multi-byte character split across chunks is not
           // decoded into a replacement character.
           accumulated += decoder.decode(value, { stream: true });
           setText(accumulated);
         }
 
+        if (controller.signal.aborted) return;
         accumulated += decoder.decode();
         setText(accumulated);
         setState(accumulated.trim().length > 0 ? "done" : "unavailable");
       } catch {
         // Includes the abort below, where the component is already gone and the
         // setter is a no-op.
-        setState("unavailable");
+        if (!controller.signal.aborted) { setText(""); setState("unavailable"); }
       }
     })();
 
@@ -147,10 +151,10 @@ export function RetrospectiveModal({
           aria-live="polite"
         >
           {state === "unavailable" ? (
-            <p className="rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-sm text-slate-400">
-              This retrospective isn&apos;t available right now.
+            <div className="rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-sm text-slate-400">
+              <AiUnavailableNotice />
               <button type="button" className="ml-2 text-violet-200 underline" onClick={() => setRetry(value => value + 1)}>Retry retrospective</button>
-            </p>
+            </div>
           ) : text.length === 0 ? (
             <div className="space-y-3" aria-hidden>
               {["w-2/5", "w-full", "w-11/12", "w-3/5"].map((width) => (

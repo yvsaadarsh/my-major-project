@@ -103,7 +103,7 @@ export function healthChangeNarrator(context: HealthChangeContext): Notification
         const generated = await callFast(SMART_NOTIFY_SYSTEM, prompt);
 
         return sanitizeGeneratedBody(generated);
-      })();
+      })().catch(() => null);
     }
 
     return cached;

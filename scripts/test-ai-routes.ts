@@ -17,6 +17,7 @@ import { __session } from "@/lib/auth/context";
 import { __ai } from "@/lib/ai";
 
 import { POST as parseTask } from "@/app/api/v1/ai/parse-task/route";
+import { GET as narrative } from "@/app/api/v1/intelligence/projects/[projectId]/narrative/route";
 import { GET as forecast } from "@/app/api/v1/intelligence/projects/[projectId]/forecast/route";
 import { GET as retrospective } from "@/app/api/v1/projects/[projectId]/milestones/[milestoneId]/retrospective/route";
 import { POST as interpretPolicy } from "@/app/api/v1/automations/interpret/route";
@@ -232,7 +233,7 @@ async function main() {
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("422 when the model returns no JSON", res.status, 422);
-  eq("  …with the specified message", payload.error, "Could not parse task from that text");
+  eq("  …with the specified message", payload.error?.code, "ai_invalid_output");
 
   reset();
   __ai.fastReply = '{"description":"no title here"}';
@@ -261,25 +262,25 @@ async function main() {
   eq("422 on a multi-task array — never guess which one", res.status, 422);
 
   reset();
-  __ai.fastReply = '{"title":"T","priority":"bogus"}';
+  __ai.fastReply = '{"title":"Task","priority":"bogus"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("invalid priority falls back to MEDIUM", payload.priority, "MEDIUM");
 
   reset();
-  __ai.fastReply = '{"title":"T","priority":"urgent"}';
+  __ai.fastReply = '{"title":"Task","priority":"urgent"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("lowercase priority is normalized to URGENT", payload.priority, "URGENT");
 
   reset();
-  __ai.fastReply = '{"title":"T","dueDate":"next friday"}';
+  __ai.fastReply = '{"title":"Task","dueDate":"next friday"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("unparseable dueDate becomes null (never a guess)", payload.dueDate, null);
 
   reset();
-  __ai.fastReply = '{"title":"T","dueDate":"20-08-2026"}';
+  __ai.fastReply = '{"title":"Task","dueDate":"20-08-2026"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("non-ISO dueDate is rejected", payload.dueDate, null);
@@ -291,7 +292,7 @@ async function main() {
   eq("over-long title is bounded to 180 chars", payload.title.length, 180);
 
   reset();
-  __ai.fastReply = '{"title":"T","priority":123,"notes":{"a":1},"description":false}';
+  __ai.fastReply = '{"title":"Task","priority":123,"notes":{"a":1},"description":false}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("wrong-typed fields degrade safely (priority)", payload.priority, "MEDIUM");
@@ -308,7 +309,7 @@ async function main() {
   // ═══════════════════════════════════════════════════════════════════════
 
   reset();
-  __ai.fastReply = '{"title":"T"}';
+  __ai.fastReply = '{"title":"Task"}';
   await parseTask(postReq({ text: "fix the login bug", projectId: "proj_a" }), ctx({}));
   const sent = __ai.lastUser ?? "";
   check("prompt carries the user's text", sent.includes("fix the login bug"));
@@ -608,7 +609,7 @@ async function main() {
   check("retrospective uses the RETROSPECTIVE system prompt", (__ai.lastSystem ?? "").includes("retrospective on a completed milestone"));
 
   reset();
-  __ai.fastReply = '{"title":"T"}';
+  __ai.fastReply = '{"title":"Task"}';
   await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   check("parse-task uses the TASK_PARSE system prompt", (__ai.lastSystem ?? "").includes("single natural-language task description"));
 
@@ -681,7 +682,7 @@ async function main() {
   const OK_RULE = JSON.stringify({
     name: "Escalate overdue work",
     trigger: "TASK_OVERDUE",
-    condition: "priority = HIGH",
+    condition: "priority == HIGH",
     action: "NOTIFY_MANAGER",
   });
 
@@ -797,7 +798,7 @@ async function main() {
   const RULE_BODY = {
     name: "Escalate overdue work",
     trigger: "TASK_OVERDUE",
-    condition: "priority = HIGH",
+    condition: "priority == HIGH",
     action: "NOTIFY_MANAGER",
   };
 
@@ -1617,6 +1618,49 @@ async function main() {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
+  section("Phase 4: provider failures preserve deterministic simulation and redact diagnostics");
+  for (const failure of ["authentication 401", "permission 403", "quota 429", "timeout", "network", "server 503", "configuration"]) {
+    reset(); addTasks(6);
+    __ai.failFast = new Error(`${failure}: private-response-sentinel API_KEY=private-key-sentinel`);
+    const policyResponse = await interpretPolicy(jsonReq({policy: "Notify manager on done"}), ctx({}));
+    eq(`${failure}: policy unavailable`, policyResponse.status, 502);
+    const body = await policyResponse.text();
+    check(`${failure}: policy leaks no provider response/configuration`, !body.includes("sentinel") && !body.includes("API_KEY"));
+    const parsedTask = await parseTask(jsonReq({projectId: "proj_a", text: "Draft task"}), ctx({}));
+    eq(`${failure}: task drafting unavailable`, parsedTask.status, 502);
+    check(`${failure}: task error is sanitized`, !(await parsedTask.text()).includes("sentinel"));
+    __ai.calls.length = 0;
+    const sim = await simulate(jsonReq({scenario: "Complete the task", change: {type: "task_status", taskId: "task_1", status: "DONE"}}), ctx({projectId: "proj_a"}));
+    const simBody = await readJson(sim);
+    eq(`${failure}: deterministic preview survives`, sim.status, 200);
+    eq(`${failure}: no second request after failed interpretation`, __ai.calls.length, 1);
+    eq(`${failure}: narration labelled fallback`, simBody.aiProvenance.narration, "fallback");
+    check(`${failure}: signed approval contract retained`, typeof simBody.proposalToken === "string" && typeof simBody.snapshotToken === "string");
+    eq(`${failure}: preview does not mutate task`, __store.task[0].status, "TODO");
+  }
+  for (const raw of ["", "   ", "not JSON", '{"name":123}', '{"status":"simulated","interpretedIntent":"   "}']) {
+    reset(); addTasks(6); __ai.fastReply = raw;
+    const policy = await interpretPolicy(jsonReq({policy: "Notify manager"}), ctx({}));
+    eq("unusable policy output never produces a draft", policy.status, 502);
+    const sim = await readJson(await simulate(jsonReq({scenario: "Complete the task", change: {type: "task_status", taskId: "task_1", status: "DONE"}}), ctx({projectId: "proj_a"})));
+    eq("invalid interpretation uses explicit fallback", sim.aiProvenance.interpretation, "fallback");
+  }
+  reset(); __ai.fastReply = '{"title":"X"}';
+  eq("generated title must satisfy ordinary task-create minimum", (await parseTask(postReq({text: "Draft task", projectId: "proj_a"}), ctx({}))).status, 422);
+  for (const patch of [{name: "X"}, {condition: "overdue_days > 5"}, {condition: "priority = HIGH"}, {condition: ""}, {trigger: "PROJECT_HEALTH_CHANGED", condition: "status == DONE"}]) {
+    reset(); __ai.fastReply = JSON.stringify({name: "Review policy", trigger: "TASK_STATUS_CHANGED", condition: "status == DONE", action: "NOTIFY_MANAGER", ...patch});
+    const invalid = await interpretPolicy(jsonReq({policy: "Notify manager"}), ctx({}));
+    eq("unsavable or unexecutable generated rule is rejected", invalid.status, 502);
+    eq("invalid generated rule writes no automation", __store.automationRule.length, 0);
+  }
+  for (const endpoint of [narrative, forecast, retrospective]) {
+    reset(); addTasks(6); addMilestone("DONE"); __ai.streamChunks = [];
+    eq("empty narration stream fails before success response", (await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}))).status, 502);
+    reset(); addTasks(6); addMilestone("DONE"); __ai.configured = false;
+    eq("unconfigured prose is explicit unavailable", (await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}))).status, 501);
+    eq("unconfigured prose makes zero provider requests", __ai.calls.length, 0);
+  }
+
   console.log(`\n${"─".repeat(60)}`);
   console.log(`${passed} passed, ${failed} failed`);
   if (failed > 0) {

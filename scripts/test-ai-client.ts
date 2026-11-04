@@ -17,7 +17,7 @@
  *
  * Run:  npm run test:ai:client
  */
-import { ApiError } from "@google/genai";
+import { ApiError, GoogleGenAI } from "@google/genai";
 import {
   callFast,
   streamQuality,
@@ -89,9 +89,9 @@ async function main() {
     String(RETRY_ATTEMPTS));
   check("non-stream config applies the retry attempts", retryCfg.retryOptions.attempts === RETRY_ATTEMPTS);
   check("stream config disables retries (attempts === 1)", streamCfg.retryOptions.attempts === 1);
-  check("only transient codes are retryable (429 & 503 in, 400/401/403/404 out)",
-    [429, 503].every((c) => RETRYABLE_STATUS_CODES.includes(c)) &&
-      [400, 401, 403, 404].every((c) => !RETRYABLE_STATUS_CODES.includes(c)));
+  check("quota and configuration failures are never retried",
+    [408, 503].every((c) => RETRYABLE_STATUS_CODES.includes(c)) &&
+      [400, 401, 403, 404, 429].every((c) => !RETRYABLE_STATUS_CODES.includes(c)));
   check("both configs carry the bounded timeout",
     retryCfg.timeout === REQUEST_TIMEOUT_MS && streamCfg.timeout === REQUEST_TIMEOUT_MS);
 
@@ -139,7 +139,7 @@ async function main() {
   check("timeout/abort → timed-out message",
     (await callFastThrowing(Object.assign(new Error("deadline exceeded"), { name: "AbortError" }))).includes("timed out"));
   check("DNS/egress → could-not-reach message",
-    (await callFastThrowing(Object.assign(new Error("fetch failed"), { cause: "ENOTFOUND" }))).includes("could not reach"));
+    (await callFastThrowing(Object.assign(new Error("fetch failed"), { cause: "ENOTFOUND" }))).toLowerCase().includes("could not reach"));
 
   // ── redaction: the key never reaches an error message ───────────────────────
   {
@@ -149,7 +149,7 @@ async function main() {
     const leaky = new ApiError({ message: `bad request near ${sentinel} here`, status: 400 });
     const cleaned = toCleanError(leaky, "callFast").message;
     check("toCleanError scrubs the API key from a 400 message",
-      !cleaned.includes(sentinel) && cleaned.includes("[redacted-key]"));
+      !cleaned.includes(sentinel) && !cleaned.includes("bad request near"));
     const leaky2 = toCleanError(new Error(`oops ${sentinel}`), "x").message;
     check("toCleanError scrubs the key from a generic Error", !leaky2.includes(sentinel));
     check("isAiConfigured true when key set", isAiConfigured() === true);
@@ -210,7 +210,49 @@ async function main() {
     check(`reject incomplete stream: ${reason ?? "missing marker"}`, rejected);
   }
 
-  __setClientFactoryForTests(null);
+  // Empty STOP streams must not report success; factory/config errors are
+  // normalized too (construction previously happened outside the try/catch).
+  for (const chunks of [[], [{text: "  ", candidates: [{finishReason: "STOP"}]}]]) {
+    const f = fakeClient({onStream: () => (async function* () { yield* chunks; })()});
+    __setClientFactoryForTests(() => f.client as never);
+    let rejected = false;
+    try { for await (const t of streamQuality("S", "U")) void t; } catch { rejected = true; }
+    check("empty/whitespace stream rejected even with STOP", rejected);
+  }
+  __setClientFactoryForTests(() => { throw new Error("private-config-sentinel"); });
+  for (const operation of [async () => callFast("S", "U"), async () => { for await (const t of streamQuality("S", "U")) void t; }]) {
+    let message = "";
+    try { await operation(); } catch (e) { message = (e as Error).message; }
+    check("factory configuration failure is normalized", message.includes("failed") && !message.includes("private-config-sentinel"));
+  }
+  const savedKey = process.env.GEMINI_API_KEY;
+  const savedFetch = globalThis.fetch;
+  try {
+    delete process.env.GEMINI_API_KEY;
+    __setClientFactoryForTests(null);
+    let rejected = false;
+    try { await callFast("S", "U"); } catch { rejected = true; }
+    check("missing key fails safely before transport", rejected && !isAiConfigured());
+    process.env.GEMINI_API_KEY = "fake-key-only-never-sent";
+    // Exercise the actual SDK retry policy. ALL fetches are intercepted; no
+    // provider connection, real key, proxy credential or quota is involved.
+    for (const status of [400, 401, 403, 429]) {
+      let requests = 0;
+      globalThis.fetch = (async () => {
+        requests++;
+        return new Response(JSON.stringify({error: {code: status, message: "private-response-sentinel"}}), {status, headers: {"content-type": "application/json"}});
+      }) as typeof fetch;
+      __setClientFactoryForTests(() => new GoogleGenAI({apiKey: "fake-key-only-never-sent"}));
+      let message = "";
+      try { await callFast("S", "U"); } catch (e) { message = (e as Error).message; }
+      check(`actual SDK ${status}: exactly one transport request`, requests === 1, String(requests));
+      check(`actual SDK ${status}: no raw provider output`, !!message && !message.includes("private-response-sentinel"));
+    }
+  } finally {
+    globalThis.fetch = savedFetch;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;
+    __setClientFactoryForTests(null);
+  }
 
   console.log(`\n${"─".repeat(60)}`);
   console.log(`${pass} passed, ${fail} failed`);

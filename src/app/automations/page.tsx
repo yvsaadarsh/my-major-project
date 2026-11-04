@@ -201,7 +201,7 @@ export default function AutomationsPage() {
           );
         } else if (caught.status === 502) {
           setInterpretError(
-            "The AI service is temporarily unavailable. Please try again in a moment.",
+            "AI could not produce a valid rule draft. Try again later or use the manual form below.",
           );
         } else if (caught.status === 403) {
           setInterpretError("You don't have permission to interpret policies.");

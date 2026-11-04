@@ -204,6 +204,7 @@ export const GET = withTenantGuard<Params>(
     let first: IteratorResult<string>;
     try {
       first = await iterator.next();
+      if (first.done) throw new Error("Empty AI output");
     } catch (error) {
       console.error("[retrospective] upstream failed before first chunk", error);
       throw new ApiError(
@@ -238,8 +239,7 @@ export const GET = withTenantGuard<Params>(
         }
       },
       async cancel() {
-        // Modal closed or navigated away — stop the upstream request so a
-        // cancelled retrospective stops billing.
+        // Release the local iterator. Remote cancellation/billing is unverified.
         await iterator.return?.();
       },
     });

@@ -15,8 +15,8 @@ import { loadProjectIntelligenceSnapshot } from "@/lib/intelligence/project-snap
  *
  * Two guards keep the forecast honest:
  *
- *  - **Not configured → 501.** No key, no section. The UI hides it on this exact
- *    status rather than surfacing an error for content nobody asked for.
+ *  - **Not configured → 501.** The UI displays an unconfigured notice; the
+ *    deterministic analysis remains available.
  *  - **Too little history → 200 { insufficient }.** `docs/INTELLIGENCE.md`
  *    deliberately refuses predicted dates on tiny projects ("confident-looking
  *    numbers with no basis"). A forecast over fewer than five open tasks, or a
@@ -39,7 +39,7 @@ export const GET = withTenantGuard<{ projectId: string }>(
     const now = new Date();
 
     // 501, not 500: the request was understood, the feature is simply not
-    // enabled here. The client keys off this to hide the section entirely.
+    // enabled here. The client displays an unconfigured notice.
     if (!isAiConfigured()) {
       return json({ error: "AI not configured" }, 501);
     }
@@ -96,6 +96,7 @@ export const GET = withTenantGuard<{ projectId: string }>(
     let first: IteratorResult<string>;
     try {
       first = await iterator.next();
+      if (first.done) throw new Error("Empty AI output");
     } catch (error) {
       console.error("[forecast] upstream failed before first chunk", error);
       throw new ApiError(
@@ -130,8 +131,7 @@ export const GET = withTenantGuard<{ projectId: string }>(
         }
       },
       async cancel() {
-        // Reader went away — stop the upstream request so a cancelled forecast
-        // stops billing rather than running to completion.
+        // Release the local iterator. Remote cancellation/billing is unverified.
         await iterator.return?.();
       },
     });
