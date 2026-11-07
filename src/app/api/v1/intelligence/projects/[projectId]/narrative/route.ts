@@ -109,9 +109,12 @@ export const GET = withTenantGuard<{ projectId: string }>(
       confidenceLevel: health.confidence.level,
     };
 
+    const upstreamAbort = new AbortController();
+    const upstreamSignal = AbortSignal.any([_request.signal, upstreamAbort.signal]);
     const iterator = streamQuality(
       NARRATIVE_HEALTH_SYSTEM,
       JSON.stringify(modelContext),
+      { signal: upstreamSignal },
     )[Symbol.asyncIterator]();
 
     // Pull the first chunk eagerly so an immediate provider failure surfaces as
@@ -157,7 +160,9 @@ export const GET = withTenantGuard<{ projectId: string }>(
         }
       },
       async cancel() {
-        // Release the local iterator. Remote cancellation/billing is unverified.
+        // Abort in-flight SDK reads before returning its iterator. Remote
+        // provider billing/cancellation remains outside this local guarantee.
+        upstreamAbort.abort();
         await iterator.return?.();
       },
     });

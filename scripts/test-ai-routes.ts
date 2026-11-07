@@ -72,6 +72,8 @@ function reset() {
   __ai.streamChunks = ["chunk-1 ", "chunk-2"];
   __ai.failFast = null;
   __ai.failStreamAt = null;
+  __ai.streamError = null;
+  __ai.waitStreamAt = null;
   __ai.lastSystem = null;
   __ai.lastUser = null;
   __ai.calls.length = 0;
@@ -1659,6 +1661,54 @@ async function main() {
     reset(); addTasks(6); addMilestone("DONE"); __ai.configured = false;
     eq("unconfigured prose is explicit unavailable", (await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}))).status, 501);
     eq("unconfigured prose makes zero provider requests", __ai.calls.length, 0);
+  }
+
+  section("Phase 5: prose failures, abort propagation and body cancellation");
+  for (const endpoint of [narrative, forecast, retrospective]) {
+    for (const failure of ["authentication", "permission", "quota", "timeout", "network", "server", "configuration"]) {
+      reset(); addTasks(6); addMilestone("DONE");
+      __ai.failStreamAt = 0; __ai.streamError = new Error(`${failure} private-provider-sentinel`);
+      const response = await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+      eq(`prose ${failure}: failure before streaming`, response.status, 502);
+      check(`prose ${failure}: no provider diagnostic leak`, !(await response.text()).includes("private-provider-sentinel"));
+      eq(`prose ${failure}: exactly one call`, __ai.calls.length, 1);
+    }
+    reset(); addTasks(6); addMilestone("DONE"); __ai.streamChunks = ["partial", "not completed"]; __ai.failStreamAt = 1;
+    const partial = await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+    let incompleteRejected = false;
+    try { await partial.text(); } catch { incompleteRejected = true; }
+    check("every prose route rejects interrupted body instead of completing partial output", incompleteRejected);
+
+    reset(); addTasks(6); addMilestone("DONE"); __ai.streamChunks = ["first", "blocked"]; __ai.waitStreamAt = 1;
+    const controller = new AbortController();
+    const response = await endpoint(new Request("http://localhost", {signal: controller.signal}) as never, ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+    const signal = __ai.calls[0]?.signal;
+    check("prose passes a cancellable signal into SDK layer", !!signal && !signal.aborted);
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    check("reader cancellation aborts pending upstream read", signal?.aborted === true && __ai.cancelled);
+
+    reset(); addTasks(6); addMilestone("DONE");
+    const aborted = new AbortController(); aborted.abort();
+    const rejected = await endpoint(new Request("http://localhost", {signal: aborted.signal}) as never, ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+    eq("aborted prose request cannot return completed output", rejected.status, 502);
+  }
+  for (const kind of ["task", "policy", "simulation"]) {
+    reset(); addTasks(6);
+    const controller = new AbortController(); controller.abort();
+    const data = kind === "task" ? {projectId: "proj_a", text: "Draft task"}
+      : kind === "policy" ? {policy: "Notify manager"}
+      : {scenario: "Complete task", change: {type: "task_status", taskId: "task_1", status: "DONE"}};
+    const request = new Request("http://localhost", {method: "POST", body: JSON.stringify(data), signal: controller.signal}) as never;
+    const response = kind === "task" ? await parseTask(request, ctx({})) : kind === "policy" ? await interpretPolicy(request, ctx({})) : await simulate(request, ctx({projectId: "proj_a"}));
+    check(`${kind}: aborted signal reaches provider boundary`, __ai.calls[0]?.signal?.aborted === true);
+    eq(`${kind}: no repeated call on aborted request`, __ai.calls.length, 1);
+    if (kind === "simulation") {
+      const result = await response.json();
+      eq("aborted simulation remains deterministic fallback", result.aiProvenance.narration, "fallback");
+      eq("aborted preview stays read-only", __store.task[0].status, "TODO");
+    } else eq(`${kind}: aborted generation is unavailable`, response.status, 502);
   }
 
   console.log(`\n${"─".repeat(60)}`);

@@ -53,6 +53,13 @@ async function main() {
     independent.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`,
   ]);
   check(connectionA[0].pid !== connectionB[0].pid, "Independent PostgreSQL connections verified");
+  const { hasPermission, assertPermission, Permission } = await import("../src/lib/rbac");
+  for (const role of [undefined, null, "", "OWNER", "admin", "__proto__", "constructor"]) {
+    check(!hasPermission(role as never, Permission.ProjectsRead), "Unknown backend role receives no permission");
+    let denied = false;
+    try { assertPermission(role as never, Permission.ProjectsRead); } catch (error) { denied = (error as {status?: number}).status === 403; }
+    check(denied, "Unknown backend role returns forbidden instead of throwing TypeError");
+  }
   const { hashPassword, verifyPassword } = await import("../src/lib/auth/password");
   const { createSessionToken, verifySessionToken } = await import("../src/lib/auth/session");
   const { requireTenantContext, requireAuthenticatedUser } = await import("../src/lib/auth/context");

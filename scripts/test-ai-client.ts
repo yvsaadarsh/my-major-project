@@ -248,6 +248,33 @@ async function main() {
       check(`actual SDK ${status}: exactly one transport request`, requests === 1, String(requests));
       check(`actual SDK ${status}: no raw provider output`, !!message && !message.includes("private-response-sentinel"));
     }
+    for (const streamed of [false, true]) {
+      let requests = 0;
+      let transportSignal: AbortSignal | null = null;
+      let entered!: () => void;
+      const transportEntered = new Promise<void>(resolve => { entered = resolve; });
+      globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+        requests++;
+        transportSignal = init?.signal ?? null;
+        entered();
+        return new Promise<Response>((_resolve, reject) => {
+          const rejectAbort = () => reject(new DOMException("private abort detail", "AbortError"));
+          if (transportSignal?.aborted) rejectAbort();
+          else transportSignal?.addEventListener("abort", rejectAbort, {once: true});
+        });
+      }) as typeof fetch;
+      __setClientFactoryForTests(() => new GoogleGenAI({apiKey: "fake-key-only-never-sent"}));
+      const controller = new AbortController();
+      const operation = streamed ? (async () => { for await (const chunk of streamQuality("S", "U", {signal: controller.signal})) void chunk; })()
+        : callFast("S", "U", {signal: controller.signal});
+      const outcome = operation.then(() => "unexpected success", error => (error as Error).message);
+      await transportEntered;
+      controller.abort();
+      const message = await outcome;
+      check(`actual SDK ${streamed ? "stream" : "fast"}: abort reaches transport`, transportSignal !== null && (transportSignal as AbortSignal).aborted);
+      check(`actual SDK ${streamed ? "stream" : "fast"}: abort does not retry`, requests === 1);
+      check(`actual SDK ${streamed ? "stream" : "fast"}: abort rejects safely`, message.includes("failed") && !message.includes("private abort detail"));
+    }
   } finally {
     globalThis.fetch = savedFetch;
     if (savedKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = savedKey;

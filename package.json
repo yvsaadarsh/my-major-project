@@ -2,7 +2,7 @@
   "name": "project-os",
   "version": "0.1.0",
   "private": true,
-  "description": "Project OS — a multi-tenant project & work management platform with a server-side AI layer.",
+  "description": "Project OS \u2014 a multi-tenant project & work management platform with a server-side AI layer.",
   "scripts": {
     "dev": "next dev --webpack",
     "build": "prisma generate && next build",
@@ -24,7 +24,9 @@
     "test:e2e": "playwright test",
     "test:ui": "tsx scripts/test-ui.ts",
     "test:core:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-core-postgres.ts",
-    "test:simulation:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-simulation-postgres.ts"
+    "test:simulation:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-simulation-postgres.ts",
+    "test:integrated:postgres": "tsc --noEmit --incremental false -p tsconfig.integration.json && tsx --tsconfig tsconfig.integration.json scripts/test-integrated-postgres.ts",
+    "test:e2e:safety": "tsx scripts/test-e2e-safety.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

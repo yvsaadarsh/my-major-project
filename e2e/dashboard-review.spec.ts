@@ -31,7 +31,7 @@ test('dashboard failure offers retry without presenting fabricated zero metrics'
   await expect(page.locator('section').filter({has:page.getByText('Active projects',{exact:true})}).getByText(String(count),{exact:true})).toBeVisible();
 });
 
-test('dashboard counts update after task completion and desktop/mobile fit',async({page})=>{
+test('dashboard counts update after task completion and desktop/mobile fit',async({page},testInfo)=>{
   await page.goto('/dashboard');
   const before=(await apiFetch(page,'GET','/api/v1/dashboard/summary')).json as {summary:{taskCount:number;completedTaskCount:number}};
   const projects=(await apiFetch(page,'GET','/api/v1/projects')).json as {projects:{id:string}[]};
@@ -49,7 +49,7 @@ test('dashboard counts update after task completion and desktop/mobile fit',asyn
       await expect(page.getByRole('navigation',{name:'Mobile navigation'}).getByRole('link',{name:'Projects',exact:true})).toBeVisible();
     }
     await page.getByRole('heading',{name:'Project pulse'}).scrollIntoViewIfNeeded();
-    await page.screenshot({path:`/workspace/.onboarding/results/dashboard-${width}.png`,fullPage:true});
+    await page.screenshot({path:testInfo.outputPath(`dashboard-${width}.png`),fullPage:true});
     if(width===390){
       await page.getByRole('navigation',{name:'Mobile navigation'}).getByRole('link',{name:'Projects',exact:true}).click();
       await expect(page).toHaveURL(/\/projects$/);
@@ -86,10 +86,9 @@ test('AI stream failures stay visible and Refresh retries (mocked provider)',asy
   const id=list.projects[0].id;let fail=true;
   for(const feature of ['narrative','forecast'])await page.route(`**/api/v1/intelligence/projects/${id}/${feature}`,route=>route.fulfill(fail?{status:502,json:{error:'upstream'}}:{contentType:'text/plain',body:'Complete test narrative. Metrics remain authoritative.'}));
   await page.goto(`/intelligence/${id}`);
-  await expect(page.getByText('AI brief could not complete. Use Refresh to retry.')).toBeVisible();
-  await expect(page.getByText('AI forecast could not complete. Use Refresh to retry.')).toBeVisible();
+  await expect(page.getByText('AI output is unavailable or could not be completed.', {exact:false})).toHaveCount(2);
   fail=false;await page.getByRole('button',{name:'Refresh',exact:true}).click();
-  await expect(page.getByText('AI brief could not complete. Use Refresh to retry.')).toHaveCount(0);
+  await expect(page.getByText('AI output is unavailable or could not be completed.')).toHaveCount(0);
   await expect(page.getByText('Complete test narrative. Metrics remain authoritative.')).toHaveCount(2);
 });
 
@@ -112,11 +111,11 @@ test('comments, audit activity, and notification read state persist',async({page
   expect(after.unreadCount).toBe(0);
 });
 
-test('sign in through the browser opens the real dashboard',async({browser})=>{
+test('sign in through the browser opens the real dashboard',async({browser,baseURL})=>{
   const context=await browser.newContext({storageState:{cookies:[],origins:[]}});
   const page=await context.newPage();
   try{
-    await page.goto('http://127.0.0.1:3123/');
+    await page.goto(new URL('/',baseURL).href);
     await page.getByRole('tab',{name:'Sign in',exact:true}).click();
     await page.locator('input[type=email]').fill('ada@northwind.test');
     await page.locator('input[type=password]').fill('Password123!');

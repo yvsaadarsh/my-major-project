@@ -137,13 +137,14 @@ export type PolicyInterpretResult =
  */
 export async function interpretAutomationPolicy(
   policy: string,
+  options?: { signal?: AbortSignal },
 ): Promise<PolicyInterpretResult> {
   const userMessage = buildAutomationVocabulary(policy);
 
   let rawText: string;
 
   try {
-    rawText = await callFast(AUTOMATION_PARSE_SYSTEM, userMessage);
+    rawText = await callFast(AUTOMATION_PARSE_SYSTEM, userMessage, options);
   } catch {
     return {
       status: "ai_error",

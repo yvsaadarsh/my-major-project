@@ -7,6 +7,10 @@
  * is read from or written to a shared system.
  */
 import path from "node:path";
+import { validateE2eEnvironment } from "./safety";
+
+// Reject accidental execution/import outside the guarded local test environment.
+validateE2eEnvironment(process.env);
 
 export const ROLE_STORAGE_DIR = path.join(__dirname, ".auth");
 

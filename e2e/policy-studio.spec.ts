@@ -2,15 +2,8 @@ import { test, expect } from "@playwright/test";
 
 import { apiFetch, storageStatePath } from "./fixtures";
 
-/**
- * Flow 1 — Policy Studio: a newly created rule is saved DISABLED, and explicit
- * activation flips it to enabled (D-8 end-to-end through the UI).
- *
- * The runnable path is the MANUAL create form, which needs no AI. The
- * AI-interpret variant of this flow (Interpret → draft → Save) is covered by a
- * separate test that marks itself BLOCKED when the deployment has no AI key,
- * since the interpret endpoint returns 501 without one.
- */
+/** Manual fallback and a separately labelled mocked interpretation exercise
+ * the browser save/activation flow without any live provider request. */
 test.use({ storageState: storageStatePath("ADMIN") });
 
 /** Innermost rule-card div that contains both the name and a toggle button. */
@@ -46,28 +39,32 @@ test("manual rule is created disabled, then explicitly activated", async ({ page
   await expect(toggle).toHaveText("Enabled");
 });
 
-test("AI-interpret save path saves a disabled draft [needs AI key]", async ({ page }) => {
+test("missing AI key reports unavailable while the manual form remains usable", async ({ page }) => {
   await page.goto("/automations");
-  // Probe the interpret endpoint; without an AI key it returns 501.
-  const probe = await apiFetch(page, "POST", "/api/v1/automations/interpret", {
-    policy: "When a high priority task becomes overdue, notify the manager",
-  });
+  await page.getByPlaceholder(/When a task becomes overdue/i).fill("Notify the manager on completion");
+  const response = page.waitForResponse(r => r.url().endsWith("/automations/interpret"));
+  await page.getByRole("button", {name: "Interpret policy"}).click();
+  expect((await response).status()).toBe(501);
+  await expect(page.getByText(/AI policy interpretation is not configured/)).toBeVisible();
+  await expect(page.getByRole("heading", {name: "New rule"})).toBeVisible();
+  await expect(page.getByRole("button", {name: "Create rule"})).toBeEnabled();
+});
 
-  // 501 = no key; 502 ai_error = key present but the account cannot serve a
-  // model call (e.g. credit balance too low). Interpret has no deterministic
-  // fallback, so either way the AI draft path cannot be verified → BLOCKED.
-  test.skip(
-    probe.status === 501 || probe.status === 502,
-    `BLOCKED: live model unavailable (interpret returned ${probe.status}). ` +
-      `Requires a funded development GEMINI_API_KEY.`,
-  );
-
-  // With a key present, exercise the real Interpret → Save path and assert the
-  // saved rule is disabled.
-  await page
-    .getByPlaceholder(/When a task becomes overdue/i)
-    .fill("When a high priority task becomes overdue, notify the manager");
-  await page.getByRole("button", { name: "Interpret policy" }).click();
-  await page.getByRole("button", { name: /^Save (rule|anyway)$/ }).click();
+test("mocked interpretation is reviewed then saved as a disabled draft through the UI", async ({ page }) => {
+  const name = `Mocked browser policy ${Date.now()}`;
+  await page.route("**/api/v1/automations/interpret", route => route.fulfill({json: {
+    draft: {name, trigger: "TASK_STATUS_CHANGED", condition: "status == DONE", action: "NOTIFY_MANAGER"},
+    conflicts: [], sourcePolicy: "Notify the manager on completion",
+  }}));
+  await page.goto("/automations");
+  await page.getByPlaceholder(/When a task becomes overdue/i).fill("Notify the manager on completion");
+  await page.getByRole("button", {name: "Interpret policy"}).click();
+  await expect(page.getByText("AI-generated draft", {exact: true})).toBeVisible();
+  const saved = page.waitForResponse(r => r.url().endsWith("/api/v1/automations") && r.request().method() === "POST");
+  await page.getByRole("button", {name: /^Save (rule|anyway)$/}).click();
+  expect((await saved).status()).toBe(201);
   await expect(page.getByText(/saved as a disabled draft/i)).toBeVisible();
+  const persisted = await apiFetch(page, "GET", "/api/v1/automations");
+  const rule = (persisted.json as {automationRules: {name: string; enabled: boolean}[]}).automationRules.find(r => r.name === name);
+  expect(rule?.enabled).toBe(false);
 });

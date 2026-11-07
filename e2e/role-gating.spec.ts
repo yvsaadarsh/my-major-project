@@ -32,7 +32,7 @@ test.describe("MEMBER cannot manage policies", () => {
     const res = await apiFetch(page, "POST", "/api/v1/automations", {
       name: "member should not create",
       trigger: "TASK_OVERDUE",
-      condition: "priority = HIGH",
+      condition: "priority == HIGH",
       action: "NOTIFY_MANAGER",
     });
     expect(res.status).toBe(403);

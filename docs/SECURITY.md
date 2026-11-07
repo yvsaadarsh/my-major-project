@@ -15,21 +15,26 @@ those paths, not a proof covering every possible request or concurrency schedule
 **Layer 1 — database structure.** Org-owned child rows carry `organization_id` and
 reference their parents via **composite foreign keys** `(id, organization_id)`.
 Postgres itself rejects a task whose `(project_id, organization_id)` pair does not
-match an existing project row. Cross-tenant references are structurally impossible,
-not merely discouraged.
+match an existing project row. These composite constraints reject the covered
+cross-tenant parent/child relationships; other references still require the
+application checks described below. This is not PostgreSQL Row-Level Security
+(RLS), and no RLS implementation or RLS test is claimed.
 
 **Layer 2 — server-derived tenant context.** `requireTenantContext()`
 (`src/lib/auth/context.ts`) resolves the active organization from the **signed
 session cookie**, then confirms the user has an ACTIVE membership in it. The client
 cannot supply or override the organization id.
 
-**Layer 3 — scoped queries.** Reads/writes go through helpers in
-`src/lib/tenant/queries.ts` that always filter by `organizationId`, returning 404
+**Layer 3 — scoped queries.** Tenant helpers in
+`src/lib/tenant/queries.ts` filter by `organizationId`, returning 404
 (not 403) when a resource is absent from the caller's tenant — avoiding existence
-leaks.
+leaks. Direct Prisma calls must enforce the equivalent tenant scope; helper
+existence alone does not prove every query is safe.
 
-**Layer 4 — the guard wrapper.** `withTenantGuard(permission, handler)` ensures no
-handler can accidentally skip auth, tenant resolution, or permission checks.
+**Layer 4 — the guard wrapper.** Handlers wrapped in
+`withTenantGuard(permission, handler)` receive authentication, tenant resolution
+and permission checks. New routes must opt into the correct guard; the helper
+does not automatically secure an unwrapped route.
 
 ## Authentication
 
@@ -50,6 +55,8 @@ SameSite=Lax; logout clears the same cookie attributes.
 - A single matrix in `src/lib/rbac.ts` maps each role to explicit permissions
   (e.g. `projects:create`, `tasks:assign`, `members:manage`).
 - `assertPermission(role, permission)` throws `403 forbidden` when denied.
+  Unknown/malformed runtime roles receive no permission and a controlled 403,
+  rather than an undefined-map-entry exception.
 - `canManageRole` prevents privilege escalation (only ADMIN manages roles).
 - Member role/removal routes lock the organization row, revalidate the active
   administrator, and run `assertNotLastActiveAdmin` and the write in the same
@@ -59,7 +66,10 @@ SameSite=Lax; logout clears the same cookie attributes.
 
 ## Input handling & error hygiene
 
-- Every mutating request body is validated by a Zod schema before use.
+- `parseJson` validates schema-bound request bodies before handler use.
+  Identifier-only and bodyless mutations instead rely on authorization/reference
+  checks.
+  New or changed handlers must preserve the appropriate validation boundary.
 - `handleApiError` returns structured, safe JSON. Stack traces, SQL errors and
   internal details are never sent to clients (unknown errors → generic 500).
 - Responses are `Cache-Control: no-store` to avoid caching tenant data.
@@ -280,3 +290,20 @@ content during its validity window; this is content-based concurrency, not an
 append-only revision counter. Every Apply revalidates the current relevant
 state and business rules. Full details and test boundaries are in the
 [Phase 3 report](PHASE-3-IMPLEMENTATION-REPORT.md).
+
+## Guarded integrated testing (Phase 5)
+
+Mutable browser tests require the fail-closed configuration in `e2e/safety.ts`:
+explicit test mode, a uniquely named and acknowledged disposable database,
+loopback database and HTTP application origins, actual connected database identity
+verification, and an initially empty migrated database. Playwright cannot reuse
+an arbitrary running server. The harness seeds and starts a production-mode local
+server with the verified database, blank Gemini key and new session secret;
+global setup checks invocation metadata before login. No review or shared
+configuration is a valid substitute. See [Phase 5 report](PHASE-5-INTEGRATED-AUDIT-REPORT.md)
+for negative tests, fresh-database commands and exact execution boundaries.
+
+AI routes forward request cancellation to the SDK. Prose response cancellation
+also aborts the local upstream signal. Mocked transport verifies this propagation;
+it does not establish provider-side cancellation timing or billing cessation.
+No live model or hosted-security certification follows from these tests.

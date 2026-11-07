@@ -48,6 +48,7 @@ test("data pages hydrate, refresh, and preserve project view preferences", async
 test("project/task writes and cross-tenant reads use the real database", async ({
   page,
   browser,
+  baseURL,
 }) => {
   await page.goto("/projects");
   const projectResponse = await apiFetch(page, "POST", "/api/v1/projects", {
@@ -75,6 +76,7 @@ test("project/task writes and cross-tenant reads use the real database", async (
   const task = await apiFetch(page, "GET", `/api/v1/tasks/${taskId}`);
   expect((task.json as { task: { status: string } }).task.status).toBe("DONE");
   const context = await browser.newContext({
+    baseURL,
     storageState: { cookies: [], origins: [] },
   });
   const outsider = await context.newPage();

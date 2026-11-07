@@ -67,7 +67,7 @@ export const POST = withTenantGuard(
 
     let raw: string;
     try {
-      raw = await callFast(TASK_PARSE_SYSTEM, prompt);
+      raw = await callFast(TASK_PARSE_SYSTEM, prompt, { signal: request.signal });
     } catch (error) {
       // `callFast` has already scrubbed tenant data from the message; it is safe
       // to log but developer-facing, so the client gets a generic 502.

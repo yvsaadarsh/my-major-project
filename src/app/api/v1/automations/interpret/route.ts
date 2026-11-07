@@ -71,7 +71,7 @@ export const POST = withTenantGuard(
     // ── 3. Call AI interpreter ──────────────────────────────────────────────
     // Leaf module — returns a typed result, never throws. organizationId is
     // not passed: the AI layer has no tenant context by design.
-    const interpretation = await interpretAutomationPolicy(policy);
+    const interpretation = await interpretAutomationPolicy(policy, { signal: request.signal });
 
     if (interpretation.status === "ai_error") {
       return json(

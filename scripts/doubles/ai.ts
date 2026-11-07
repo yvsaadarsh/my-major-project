@@ -20,6 +20,8 @@ export const __ai: {
   failFast: Error | null;
   /** Index at which the stream throws; 0 means "before the first chunk". */
   failStreamAt: number | null;
+  streamError: Error | null;
+  waitStreamAt: number | null;
   lastSystem: string | null;
   lastUser: string | null;
   /**
@@ -28,34 +30,42 @@ export const __ai: {
    * call, which is misleading for the simulate route: its interpretation call
    * is followed by a narration call that would overwrite them.
    */
-  calls: Array<{ system: string; user: string }>;
+  calls: Array<{ system: string; user: string; signal?: AbortSignal }>;
   /** Set when the generator is returned early — proves upstream cancellation. */
   cancelled: boolean;
 } = {
   configured: true, fastReply: "{}", streamChunks: ["ok"], failFast: null,
-  failStreamAt: null, lastSystem: null, lastUser: null, calls: [], cancelled: false,
+  failStreamAt: null, streamError: null, waitStreamAt: null, lastSystem: null, lastUser: null, calls: [], cancelled: false,
 };
 
 export function isAiConfigured(): boolean {
   return __ai.configured;
 }
 
-export async function callFast(system: string, user: string): Promise<string> {
+export async function callFast(system: string, user: string, options?: { signal?: AbortSignal }): Promise<string> {
   __ai.lastSystem = system;
   __ai.lastUser = user;
-  __ai.calls.push({ system, user });
+  __ai.calls.push({ system, user, signal: options?.signal });
+  options?.signal?.throwIfAborted();
   if (__ai.failFast) throw __ai.failFast;
   return __ai.fastReply;
 }
 
-export async function* streamQuality(system: string, user: string): AsyncIterable<string> {
+export async function* streamQuality(system: string, user: string, options?: { signal?: AbortSignal }): AsyncIterable<string> {
   __ai.lastSystem = system;
   __ai.lastUser = user;
-  __ai.calls.push({ system, user });
+  __ai.calls.push({ system, user, signal: options?.signal });
+  options?.signal?.throwIfAborted();
   __ai.cancelled = false;
   try {
     for (let i = 0; i < __ai.streamChunks.length; i++) {
-      if (__ai.failStreamAt === i) throw new Error("upstream failed");
+      if (__ai.waitStreamAt === i) {
+        await new Promise<never>((_resolve, reject) => {
+          if (options?.signal?.aborted) reject(new DOMException("Aborted", "AbortError"));
+          else options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      if (__ai.failStreamAt === i) throw __ai.streamError ?? new Error("upstream failed");
       yield __ai.streamChunks[i];
     }
   } finally {

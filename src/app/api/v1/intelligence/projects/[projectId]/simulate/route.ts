@@ -119,7 +119,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
     const aiProvenance = { interpretation: "fallback", narration: "fallback" };
 
     if (isAiConfigured()) try {
-      const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage);
+      const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage, { signal: request.signal });
       const parsed = interpretResultSchema.safeParse(JSON.parse(raw));
 
       if (!parsed.success) {
@@ -176,9 +176,9 @@ export const POST = withTenantGuard<{ projectId: string }>(
       signalChanges: diff.signalChanges,
     });
 
-    if (isAiConfigured() && !interpretationRequestFailed) try {
+    if (isAiConfigured() && !interpretationRequestFailed && !request.signal.aborted) try {
       narration = await collectStream(
-        streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage),
+        streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage, { signal: request.signal }),
       );
       if (narration) aiProvenance.narration = "gemini";
       if (!narration) {

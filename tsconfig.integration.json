@@ -16,7 +16,9 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "scripts/test-simulation-postgres.ts",
-    "scripts/test-simulation-domain.ts"
+    "scripts/test-simulation-domain.ts",
+    "scripts/test-integrated-postgres.ts",
+    "scripts/test-e2e-safety.ts"
   ],
   "exclude": [
     "node_modules",

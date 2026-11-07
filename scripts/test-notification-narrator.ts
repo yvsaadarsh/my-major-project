@@ -14,6 +14,7 @@
  *
  * Run via test:domain.
  */
+import { ApiError } from "@google/genai";
 import {
   sanitizeGeneratedBody,
   healthChangeNarrator,
@@ -126,6 +127,25 @@ async function main() {
     const results = await Promise.all([narrate(), narrate()]);
     check("provider failure resolves to deterministic fallback", results.every(value => value === null));
     check("failed narration is memoised without repeated requests", requests === 1);
+  }
+  for (const [category, failure] of [
+    ["authentication", new ApiError({status: 401, message: "private provider details"})],
+    ["permission", new ApiError({status: 403, message: "private provider details"})],
+    ["quota", new ApiError({status: 429, message: "private provider details"})],
+    ["server", new ApiError({status: 503, message: "private provider details"})],
+    ["timeout", new DOMException("private timeout details", "AbortError")],
+    ["network", new TypeError("fetch failed with private network details")],
+  ] as const) {
+    let requests = 0;
+    __setClientFactoryForTests(() => ({models: {generateContent() { requests++; throw failure; }}} as never));
+    const narrate = healthChangeNarrator(ctx);
+    const results = await Promise.all([narrate(), narrate()]);
+    check(`${category}: notification uses fallback without leaking diagnostics`, results.every(value => value === null));
+    check(`${category}: failed narration is reused rather than called again`, requests === 1);
+  }
+  for (const reason of ["MAX_TOKENS", "SAFETY", undefined]) {
+    __setClientFactoryForTests(() => ({models: {generateContent() { return {text: "incomplete notification", candidates: reason ? [{finishReason: reason}] : []}; }}} as never));
+    check(`incomplete notification (${reason ?? "missing marker"}) rejected`, await healthChangeNarrator(ctx)() === null);
   }
   __setClientFactoryForTests(null);
   if (priorKey === undefined) delete process.env.GEMINI_API_KEY;
