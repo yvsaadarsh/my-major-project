@@ -121,26 +121,49 @@ async function main() {
   {
     const { client, calls } = fakeClient({});
     __setClientFactoryForTests(() => client as never);
-    await callFast("S", "U", { simulationInterpretation: true });
-    const cfg = calls.generate[0].config;
+    const interpretation = await callFast("S", "U", { simulationInterpretation: true });
+    check("simulation interpretation buffers a complete stream", interpretation === "hello world" && calls.generate.length === 0 && calls.stream.length === 1);
+    const cfg = calls.stream[0].config;
     check("simulation interpretation requests JSON", cfg.responseMimeType === "application/json");
     check("simulation interpretation caps output and uses only one attempt",
       Number(cfg.maxOutputTokens) <= 2048 && (cfg.httpOptions as {retryOptions: {attempts: number}}).retryOptions.attempts === 1);
     const expectedLevel = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"].includes(FAST_MODEL) ? "MINIMAL" : ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview"].includes(FAST_MODEL) ? "LOW" : undefined;
     check("simulation interpretation uses supported thinking level", (cfg.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedLevel);
     await callFast("S", "U");
-    check("ordinary fast calls have no simulation settings", calls.generate[1].config.thinkingConfig === undefined && calls.generate[1].config.responseMimeType === undefined);
+    check("ordinary fast calls have no simulation settings", calls.generate[0].config.thinkingConfig === undefined && calls.generate[0].config.responseMimeType === undefined);
     for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk;
     const expectedQuality = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"].includes(QUALITY_MODEL) ? "MINIMAL" : ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview"].includes(QUALITY_MODEL) ? "LOW" : undefined;
-    check("simulation narration uses supported thinking level", (calls.stream[0].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality);
+    check("simulation narration uses supported thinking level", (calls.stream[1].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality);
     for await (const chunk of streamQuality("S", "U")) void chunk;
-    check("ordinary quality calls have no simulation settings", calls.stream[1].config.thinkingConfig === undefined);
+    check("ordinary quality calls have no simulation settings", calls.stream[2].config.thinkingConfig === undefined);
     const fallback = fakeClient({onStream: () => { throw new ApiError({message: "private-sentinel", status: 504}); }});
     __setClientFactoryForTests(() => fallback.client as never);
     for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk;
     check("simulation narration fallback preserves thinking level and one attempt",
       (fallback.calls.generate[0].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality && (fallback.calls.generate[0].config.httpOptions as {retryOptions: {attempts: number}}).retryOptions.attempts === 1);
     check("504 is classified as gateway timeout", toCleanError(new ApiError({message: "private-sentinel", status: 504}), "callFast").message.includes("gateway timeout (HTTP 504)"));
+  }
+
+  // An incomplete or failed interpretation stream is never treated as valid
+  // JSON and never invokes a second provider request.
+  for (const status of [429, 504, 401]) {
+    const f = fakeClient({onStream: () => (async function* () {
+      yield {text: '{"status":"simulated"'};
+      throw new ApiError({message: "private-sentinel", status});
+    })()});
+    __setClientFactoryForTests(() => f.client as never);
+    let rejected = false;
+    try { await callFast("S", "U", {simulationInterpretation: true}); } catch { rejected = true; }
+    check(`simulation stream HTTP ${status}: fails closed without retry`, rejected && f.calls.stream.length === 1 && f.calls.generate.length === 0);
+  }
+  for (const reason of ["MAX_TOKENS", "SAFETY", undefined]) {
+    const f = fakeClient({onStream: () => (async function* () {
+      yield {text: '{"status":"simulated"}', ...(reason ? {candidates:[{finishReason:reason}]} : {})};
+    })()});
+    __setClientFactoryForTests(() => f.client as never);
+    let rejected = false;
+    try { await callFast("S", "U", {simulationInterpretation: true}); } catch { rejected = true; }
+    check(`simulation stream: rejects incomplete response ${reason ?? "missing marker"}`, rejected && f.calls.generate.length === 0);
   }
 
   // ── callFast: error classification (no retry for auth/malformed) ────────────
@@ -386,6 +409,26 @@ async function main() {
       try { await callFast("S", "U"); } catch (e) { message = (e as Error).message; }
       check(`actual SDK ${status}: exactly one transport request`, requests === 1, String(requests));
       check(`actual SDK ${status}: no raw provider output`, !!message && !message.includes("private-response-sentinel"));
+    }
+    // Verify the simulation JSON profile goes through the actual buffered SSE
+    // decoder and wires the response MIME type and thinking config to Gemini.
+    {
+      const urls: string[] = [];
+      const configs: Record<string, unknown>[] = [];
+      const chunks = [
+        {candidates:[{content:{role:"model",parts:[{text:'{"status":"simulated",'}]}}]},
+        {candidates:[{content:{role:"model",parts:[{text:'"interpretedIntent":"Evaluate completion"}'}]},finishReason:"STOP"}]},
+      ];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        urls.push(String(input));
+        configs.push(JSON.parse(String(init?.body)).generationConfig);
+        return new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(""), {status:200, headers:{"content-type":"text/event-stream"}});
+      }) as typeof fetch;
+      __setClientFactoryForTests(() => new GoogleGenAI({apiKey:"fake-key-only-never-sent"}));
+      const result = JSON.parse(await callFast("S", "U", {simulationInterpretation:true}));
+      check("actual SDK simulation: exactly one streaming transport request", urls.length === 1 && urls[0].includes("streamGenerateContent"));
+      check("actual SDK simulation: decodes complete structured JSON", result.status === "simulated" && result.interpretedIntent === "Evaluate completion");
+      check("actual SDK simulation: requests JSON MIME type", configs[0]?.responseMimeType === "application/json");
     }
     // Real SDK transport (intercepted fetch): a failed streaming request falls
     // back to exactly one non-streaming completion, with no network access.

@@ -273,19 +273,51 @@ export async function callFast(
   try {
     options?.signal?.throwIfAborted();
     const client = getClient();
+    if (options?.simulationInterpretation) {
+      // Buffered generation for this particular scenario repeatedly returned
+      // provider HTTP 504. Use the proven streaming transport instead, but
+      // buffer locally and accept only a complete JSON candidate. No retries
+      // or transport fallback: never spend quota after an upstream failure.
+      const stream = await client.models.generateContentStream({
+        model: FAST_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          maxOutputTokens: Math.min(FAST_MAX_TOKENS, 2048),
+          ...simulationThinking(FAST_MODEL),
+          responseMimeType: "application/json",
+          httpOptions: buildHttpOptions(false),
+          ...(options.signal ? { abortSignal: options.signal } : {}),
+        },
+      });
+      let text = "";
+      let completed = false;
+      let firstTextMs: number | undefined;
+      let usage: { promptTokenCount?: number; thoughtsTokenCount?: number; candidatesTokenCount?: number } | undefined;
+      for await (const chunk of stream) {
+        options.signal?.throwIfAborted();
+        if (chunk.usageMetadata) usage = chunk.usageMetadata;
+        const reason = chunk.candidates?.[0]?.finishReason;
+        if (reason && reason !== "STOP") throw new IncompleteCompletionError(reason);
+        if (reason === "STOP") completed = true;
+        const part = chunk.text;
+        if (part) {
+          if (firstTextMs === undefined && part.trim()) firstTextMs = Math.round(performance.now() - startedAt);
+          text += part;
+        }
+      }
+      options.signal?.throwIfAborted();
+      if (!completed) throw new IncompleteCompletionError(undefined);
+      console.info(`[gemini] simulation streaming interpretation completed elapsedMs=${Math.round(performance.now() - startedAt)} firstTextMs=${firstTextMs ?? -1} inputTokens=${usage?.promptTokenCount ?? -1} thoughtTokens=${usage?.thoughtsTokenCount ?? -1} outputTokens=${usage?.candidatesTokenCount ?? -1}`);
+      return text.trim();
+    }
     const response = await client.models.generateContent({
       model: FAST_MODEL,
       contents: userPrompt,
       config: {
         systemInstruction: systemPrompt,
-        maxOutputTokens: options?.simulationInterpretation ? Math.min(FAST_MAX_TOKENS, 2048) : FAST_MAX_TOKENS,
-        ...(options?.simulationInterpretation ? {
-          ...simulationThinking(FAST_MODEL),
-          responseMimeType: "application/json",
-        } : {}),
-        // A simulation has a deterministic fallback. Do not multiply the
-        // request deadline or quota consumption on this interactive path.
-        httpOptions: buildHttpOptions(!options?.simulationInterpretation),
+        maxOutputTokens: FAST_MAX_TOKENS,
+        httpOptions: buildHttpOptions(true),
         ...(options?.signal ? { abortSignal: options.signal } : {}),
       },
     });
@@ -295,10 +327,6 @@ export async function callFast(
       throw new IncompleteCompletionError(reason);
     }
     console.info(`[gemini] callFast completed elapsedMs=${Math.round(performance.now() - startedAt)} timeoutMs=${REQUEST_TIMEOUT_MS}`);
-    if (options?.simulationInterpretation) {
-      const usage = response.usageMetadata;
-      console.info(`[gemini] simulation interpretation tokens input=${usage?.promptTokenCount ?? 0} thoughts=${usage?.thoughtsTokenCount ?? 0} output=${usage?.candidatesTokenCount ?? 0}`);
-    }
     return (response.text ?? "").trim();
   } catch (error) {
     const clean = toCleanError(error, "callFast");
