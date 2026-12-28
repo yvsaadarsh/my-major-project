@@ -853,6 +853,32 @@ async function main() {
       __store.automationRule[0].organizationId, "org_a");
   }
 
+  // Health-change events do not carry a task condition context. They must
+  // be authorable through the normal API without weakening task conditions.
+  const HEALTH_RULE = { ...RULE_BODY, name: "Notify on project health change", trigger: "PROJECT_HEALTH_CHANGED", condition: "" };
+  reset();
+  {
+    __ai.fastReply = JSON.stringify(HEALTH_RULE);
+    const draft = await interpretPolicy(jsonReq({ policy: "Notify manager when project health changes" }), ctx({}));
+    eq("AI health-change rule with blank condition is a valid draft", draft.status, 200);
+    eq("health interpretation stays read-only", __store.automationRule.length, 0);
+    const created = await createRule(jsonReq(HEALTH_RULE), ctx({}));
+    eq("health rule is savable through normal API", created.status, 201);
+    eq("health rule remains disabled by default", __store.automationRule[0]?.enabled, false);
+    eq("health rule preserves blank condition", __store.automationRule[0]?.condition, "");
+    const ruleId = __store.automationRule[0].id;
+    eq("health rule can be explicitly enabled", (await patchRule(jsonReq({enabled:true}), ctx({ruleId}))).status, 200);
+    eq("health rule cannot be given a task condition", (await patchRule(jsonReq({condition:"status == DONE"}), ctx({ruleId}))).status, 422);
+    eq("health rule cannot switch to task trigger without a task condition", (await patchRule(jsonReq({trigger:"TASK_STATUS_CHANGED"}), ctx({ruleId}))).status, 422);
+    eq("health rule can switch to task trigger with valid condition", (await patchRule(jsonReq({trigger:"TASK_STATUS_CHANGED",condition:"status == DONE"}), ctx({ruleId}))).status, 200);
+    eq("task rule still rejects blank condition on patch", (await patchRule(jsonReq({condition:""}), ctx({ruleId}))).status, 422);
+    eq("task rule can switch to health with explicit blank condition", (await patchRule(jsonReq({trigger:"PROJECT_HEALTH_CHANGED",condition:""}), ctx({ruleId}))).status, 200);
+  }
+  reset();
+  eq("task rule still rejects empty condition on create", (await createRule(jsonReq({...RULE_BODY,condition:""}),ctx({}))).status,422);
+  eq("health rule rejects task condition on create",(await createRule(jsonReq({...HEALTH_RULE,condition:"status == DONE"}),ctx({}))).status,422);
+  eq("invalid conditions wrote no rules",__store.automationRule.length,0);
+
   // ── Explicit activation ───────────────────────────────────────────────────
   reset();
   {

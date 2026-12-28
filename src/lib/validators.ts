@@ -97,9 +97,16 @@ export const taskCommentCreateSchema = z.object({
   body: z.string().trim().min(1).max(5000),
 });
 
+/** Health transitions have no task status/priority context. Accept an empty
+ * condition only for that trigger; retain the existing minimum for task rules. */
+export function validAutomationCondition(trigger: string, condition: string): boolean {
+  const trimmed = condition.trim();
+  return trigger === "PROJECT_HEALTH_CHANGED" ? trimmed.length === 0 : trimmed.length >= 4;
+}
+
 export const automationRuleCreateSchema = z.object({
   action: z.enum(["NOTIFY_MANAGER", "UPDATE_MILESTONE_PROGRESS", "WRITE_AUDIT_EVENT"]),
-  condition: z.string().trim().min(4).max(500),
+  condition: z.string().trim().max(500),
   description: z.string().trim().max(2000).optional(),
   /**
    * D-8: new rules are created as disabled drafts.
@@ -123,12 +130,15 @@ export const automationRuleCreateSchema = z.object({
    * purposes. Not required when creating rules directly.
    */
   sourcePolicy: z.string().trim().max(2000).optional(),
+}).refine((value) => validAutomationCondition(value.trigger, value.condition), {
+  path: ["condition"],
+  message: "Project health changes require an empty condition; task rules require a condition of at least four characters.",
 });
 
 export const automationRuleUpdateSchema = z
   .object({
     action: z.enum(["NOTIFY_MANAGER", "UPDATE_MILESTONE_PROGRESS", "WRITE_AUDIT_EVENT"]).optional(),
-    condition: z.string().trim().min(4).max(500).optional(),
+    condition: z.string().trim().max(500).optional(),
     description: z.string().trim().max(2000).nullable().optional(),
     enabled: z.boolean().optional(),
     name: z.string().trim().min(2).max(160).optional(),

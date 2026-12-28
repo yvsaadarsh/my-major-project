@@ -537,7 +537,7 @@ export default function AutomationsPage() {
             <p className="mt-1 text-sm text-slate-400">
               Conditions support <span className="font-mono text-slate-300">status</span> and{" "}
               <span className="font-mono text-slate-300">priority</span> (e.g.{" "}
-              <span className="font-mono text-slate-300">status == DONE</span>).
+              <span className="font-mono text-slate-300">status == DONE</span>). Project health changes run on any health-band transition without a task condition.
             </p>
 
             <form onSubmit={createRule} className="mt-5 space-y-4">
@@ -573,9 +573,18 @@ export default function AutomationsPage() {
                 </label>
                 <select
                   value={form.trigger}
-                  onChange={(event) =>
-                    setForm({ ...form, trigger: event.target.value as AutomationTrigger })
-                  }
+                  onChange={(event) => {
+                    const trigger = event.target.value as AutomationTrigger;
+                    setForm({
+                      ...form,
+                      trigger,
+                      condition: trigger === "PROJECT_HEALTH_CHANGED"
+                        ? ""
+                        : form.trigger === "PROJECT_HEALTH_CHANGED" ? emptyForm.condition : form.condition,
+                      action: trigger === "PROJECT_HEALTH_CHANGED" && form.action === "UPDATE_MILESTONE_PROGRESS"
+                        ? "NOTIFY_MANAGER" : form.action,
+                    });
+                  }}
                   disabled={!canManage}
                   className="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-white/[0.04] px-4 text-sm text-white outline-none transition-all focus:border-teal-300/60 disabled:cursor-not-allowed disabled:text-slate-600"
                 >
@@ -594,8 +603,8 @@ export default function AutomationsPage() {
                 <input
                   value={form.condition}
                   onChange={(event) => setForm({ ...form, condition: event.target.value })}
-                  disabled={!canManage}
-                  placeholder="status == DONE"
+                  disabled={!canManage || form.trigger === "PROJECT_HEALTH_CHANGED"}
+                  placeholder={form.trigger === "PROJECT_HEALTH_CHANGED" ? "On every health-band transition" : "status == DONE"}
                   className="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-white/[0.04] px-4 font-mono text-sm text-white outline-none transition-all placeholder:text-slate-600 focus:border-teal-300/60 disabled:cursor-not-allowed disabled:text-slate-600"
                 />
               </div>
