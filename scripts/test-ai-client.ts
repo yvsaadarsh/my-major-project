@@ -141,6 +141,29 @@ async function main() {
   check("DNS/egress → could-not-reach message",
     (await callFastThrowing(Object.assign(new Error("fetch failed"), { cause: "ENOTFOUND" }))).toLowerCase().includes("could not reach"));
 
+  check("408 → timeout message",
+    (await callFastThrowing(new ApiError({ message: "private-sentinel", status: 408 }))).includes("timed out"));
+  check("TimeoutError → timeout message",
+    (await callFastThrowing(new DOMException("private-sentinel", "TimeoutError"))).includes("timed out"));
+
+  // Live diagnostics must contain only safe fixed categories and timings.
+  {
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+    try {
+      await callFastThrowing(new ApiError({ message: "private-diagnostic-sentinel", status: 429 }));
+      const f = fakeClient({ onGenerate: () => ({text: "private-output-sentinel", candidates: [{finishReason: "private-reason-sentinel"}]}) });
+      __setClientFactoryForTests(() => f.client as never);
+      try { await callFast("private-prompt-sentinel", "private-user-sentinel"); } catch { /* expected */ }
+    } finally { console.error = originalError; }
+    check("live diagnostics identify quota and incomplete output",
+      logged.some(line => line.includes("429") && line.includes("elapsedMs=") && line.includes("timeoutMs=")) &&
+      logged.some(line => line.includes("other non-STOP reason")));
+    check("live diagnostics never include raw output, request, or provider text",
+      logged.length === 2 && !logged.join(" ").includes("sentinel"));
+  }
+
   // ── redaction: the key never reaches an error message ───────────────────────
   {
     const prior = process.env.GEMINI_API_KEY;

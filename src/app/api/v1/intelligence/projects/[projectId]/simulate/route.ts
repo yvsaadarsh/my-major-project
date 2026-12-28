@@ -125,6 +125,7 @@ export const POST = withTenantGuard<{ projectId: string }>(
       if (!parsed.success) {
         // Model returned malformed JSON. Treat as a soft failure: proceed with
         // a generic intent rather than blocking the simulation entirely.
+        console.warn("[simulate] AI interpretation schema validation failed");
         interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
       } else if (parsed.data.status === "needs_clarification") {
         return json({
@@ -139,7 +140,9 @@ export const POST = withTenantGuard<{ projectId: string }>(
       // Call 1 failure is non-fatal: we can still run the deterministic engine
       // and return a result with a fallback narration.
       interpretationRequestFailed = !(error instanceof SyntaxError);
-      console.error("[simulate] AI interpretation unavailable");
+      console.error(error instanceof SyntaxError
+        ? "[simulate] AI interpretation JSON parse failed"
+        : "[simulate] AI interpretation request failed (see Gemini client diagnostic)");
       interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
     }
 

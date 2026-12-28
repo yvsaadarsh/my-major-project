@@ -123,17 +123,31 @@ export function buildHttpOptions(retry: boolean): {
   };
 }
 
+// Only wrapper-created errors can expose these fixed completion categories.
+class IncompleteCompletionError extends Error {
+  readonly diagnostic: string;
+  constructor(reason: unknown) {
+    super("Gemini completion incomplete");
+    this.diagnostic = reason === "MAX_TOKENS" ? "MAX_TOKENS" :
+      reason === "SAFETY" ? "SAFETY" :
+      reason === undefined ? "missing finish reason" : "other non-STOP reason";
+  }
+}
+
 /** Fixed diagnostic categories only: never retain provider response text,
  * configuration, request content or nested causes in errors/logs. */
 export function toCleanError(error: unknown, operation: string): Error {
   let category = "AI request failed.";
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403) category = "Provider rejected the API key or permission.";
+    else if (error.status === 408) category = "Provider request timed out (HTTP 408).";
     else if (error.status === 429) category = "Provider rate limited the request (429). No quota retry performed.";
     else if (error.status >= 500 && error.status <= 599) category = `Provider service error (HTTP ${error.status}); retryable after recovery.`;
     else category = "Provider rejected the request.";
+  } else if (error instanceof IncompleteCompletionError) {
+    category = `Gemini completion incomplete (${error.diagnostic}).`;
   } else if (error instanceof Error) {
-    if (error.name === "AbortError" || /timed? ?out|deadline|abort/i.test(error.message)) category = "AI request timed out or was cancelled.";
+    if (error.name === "AbortError" || error.name === "TimeoutError" || /timed? ?out|deadline|abort/i.test(error.message)) category = "AI request timed out or was cancelled.";
     else if (error.name === "TypeError" || /fetch failed|network|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(error.message)) category = "Could not reach the AI provider.";
   }
   // Operation names come from this module, never from provider output.
@@ -178,7 +192,7 @@ export async function* streamQuality(
     for await (const chunk of stream) {
       const reason = chunk.candidates?.[0]?.finishReason;
       if (reason && reason !== "STOP") {
-        throw new Error(`Gemini completion incomplete (${reason}).`);
+        throw new IncompleteCompletionError(reason);
       }
       if (reason === "STOP") completed = true;
       const text = chunk.text;
@@ -213,7 +227,7 @@ export async function* streamQuality(
       });
       options?.signal?.throwIfAborted();
       if (result.candidates?.[0]?.finishReason !== "STOP") {
-        throw new Error("Gemini buffered completion incomplete.");
+        throw new IncompleteCompletionError(result.candidates?.[0]?.finishReason);
       }
       const text = result.text;
       if (!text?.trim()) throw new Error("Empty AI response.");
@@ -238,7 +252,9 @@ export async function callFast(
   userPrompt: string,
   options?: { signal?: AbortSignal },
 ): Promise<string> {
+  const startedAt = performance.now();
   try {
+    options?.signal?.throwIfAborted();
     const client = getClient();
     const response = await client.models.generateContent({
       model: FAST_MODEL,
@@ -253,11 +269,15 @@ export async function callFast(
 
     const reason = response.candidates?.[0]?.finishReason;
     if (reason !== "STOP") {
-      throw new Error(`Gemini completion incomplete (${reason ?? "missing finish reason"}).`);
+      throw new IncompleteCompletionError(reason);
     }
+    console.info(`[gemini] callFast completed elapsedMs=${Math.round(performance.now() - startedAt)} timeoutMs=${REQUEST_TIMEOUT_MS}`);
     return (response.text ?? "").trim();
   } catch (error) {
-    throw toCleanError(error, "callFast");
+    const clean = toCleanError(error, "callFast");
+    // Only the wrapper's fixed category and numeric elapsed/timeout values.
+    console.error(`[gemini] ${clean.message} elapsedMs=${Math.round(performance.now() - startedAt)} timeoutMs=${REQUEST_TIMEOUT_MS} cancelled=${options?.signal?.aborted === true}`);
+    throw clean;
   }
 }
 
