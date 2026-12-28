@@ -1064,6 +1064,8 @@ async function main() {
     await runSimulate(statusChange("task_3", "BLOCKED"));
     // The interpretation call is the first one; narration follows it.
     const interpretMessage = __ai.calls[0]?.user ?? "";
+    check("simulation explicitly opts in to the JSON latency profile", __ai.calls[0]?.simulationInterpretation === true);
+    check("simulation narration explicitly opts in to the latency profile", __ai.calls[1]?.simulationNarration === true);
     check(
       "[D-3] interpretation context names the target task",
       interpretMessage.includes("task_3"),

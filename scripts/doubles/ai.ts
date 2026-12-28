@@ -30,7 +30,7 @@ export const __ai: {
    * call, which is misleading for the simulate route: its interpretation call
    * is followed by a narration call that would overwrite them.
    */
-  calls: Array<{ system: string; user: string; signal?: AbortSignal }>;
+  calls: Array<{ system: string; user: string; signal?: AbortSignal; simulationInterpretation?: boolean; simulationNarration?: boolean }>;
   /** Set when the generator is returned early — proves upstream cancellation. */
   cancelled: boolean;
 } = {
@@ -42,19 +42,19 @@ export function isAiConfigured(): boolean {
   return __ai.configured;
 }
 
-export async function callFast(system: string, user: string, options?: { signal?: AbortSignal }): Promise<string> {
+export async function callFast(system: string, user: string, options?: { signal?: AbortSignal; simulationInterpretation?: boolean }): Promise<string> {
   __ai.lastSystem = system;
   __ai.lastUser = user;
-  __ai.calls.push({ system, user, signal: options?.signal });
+  __ai.calls.push({ system, user, signal: options?.signal, simulationInterpretation: options?.simulationInterpretation });
   options?.signal?.throwIfAborted();
   if (__ai.failFast) throw __ai.failFast;
   return __ai.fastReply;
 }
 
-export async function* streamQuality(system: string, user: string, options?: { signal?: AbortSignal }): AsyncIterable<string> {
+export async function* streamQuality(system: string, user: string, options?: { signal?: AbortSignal; simulationNarration?: boolean }): AsyncIterable<string> {
   __ai.lastSystem = system;
   __ai.lastUser = user;
-  __ai.calls.push({ system, user, signal: options?.signal });
+  __ai.calls.push({ system, user, signal: options?.signal, simulationNarration: options?.simulationNarration });
   options?.signal?.throwIfAborted();
   __ai.cancelled = false;
   try {

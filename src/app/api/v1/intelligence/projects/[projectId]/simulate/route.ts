@@ -19,10 +19,7 @@ import { prisma } from "@/lib/db";
 import { readReview, validateReview } from "@/lib/simulation/review";
 import { signProposal } from "@/lib/simulation/proposal";
 import { runSimulation } from "@/lib/domain/simulation/engine";
-import {
-  describeChange,
-  summarizeChange,
-} from "@/lib/domain/simulation/describe-change";
+import { describeChange } from "@/lib/domain/simulation/describe-change";
 
 // ─── Call 1 output schema (model output is untrusted; validate before use) ───
 
@@ -105,7 +102,6 @@ export const POST = withTenantGuard<{ projectId: string }>(
       scenario,
       changeType: change.type,
       change: describeChange(change),
-      changeSummary: summarizeChange(change),
       projectContext: {
         name: snapshot.project.name,
         healthScore: snapshot.health.score,
@@ -119,7 +115,10 @@ export const POST = withTenantGuard<{ projectId: string }>(
     const aiProvenance = { interpretation: "fallback", narration: "fallback" };
 
     if (isAiConfigured()) try {
-      const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage, { signal: request.signal });
+      const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage, {
+        signal: request.signal,
+        simulationInterpretation: true,
+      });
       const parsed = interpretResultSchema.safeParse(JSON.parse(raw));
 
       if (!parsed.success) {
@@ -181,7 +180,10 @@ export const POST = withTenantGuard<{ projectId: string }>(
 
     if (isAiConfigured() && !interpretationRequestFailed && !request.signal.aborted) try {
       narration = await collectStream(
-        streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage, { signal: request.signal }),
+        streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage, {
+          signal: request.signal,
+          simulationNarration: true,
+        }),
       );
       if (narration) aiProvenance.narration = "gemini";
       if (!narration) {

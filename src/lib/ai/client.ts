@@ -24,7 +24,7 @@
  *     transient 5xx may use one buffered quality-model request (no SDK retry).
  */
 
-import { GoogleGenAI, ApiError } from "@google/genai";
+import { GoogleGenAI, ApiError, ThinkingLevel } from "@google/genai";
 
 /**
  * The model for output a human reads as prose — narratives, retrospectives,
@@ -44,6 +44,20 @@ export const FAST_MODEL = process.env.GEMINI_FAST_MODEL?.trim() || "gemini-3.8-f
 // defaults, but allow a bounded environment override for the selected model.
 const QUALITY_MAX_TOKENS = Math.min(positiveIntEnv("GEMINI_QUALITY_MAX_TOKENS", 1024), 8192);
 const FAST_MAX_TOKENS = Math.min(positiveIntEnv("GEMINI_FAST_MAX_TOKENS", 512), 8192);
+
+/** Only opt-in simulation calls use the lowest supported reasoning level.
+ * The deterministic engine does the actual analysis, so spending the default
+ * medium/high reasoning budget on classification or prose adds latency.
+ * Leave unknown models and all other callers on their original settings. */
+function simulationThinking(model: string) {
+  if (["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"].includes(model)) {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } };
+  }
+  if (["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview"].includes(model)) {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  return {};
+}
 
 function positiveIntEnv(name: string, fallback: number): number {
   const n = Number(process.env[name]);
@@ -141,6 +155,7 @@ export function toCleanError(error: unknown, operation: string): Error {
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403) category = "Provider rejected the API key or permission.";
     else if (error.status === 408) category = "Provider request timed out (HTTP 408).";
+    else if (error.status === 504) category = "Provider gateway timeout (HTTP 504); retryable after recovery.";
     else if (error.status === 429) category = "Provider rate limited the request (429). No quota retry performed.";
     else if (error.status >= 500 && error.status <= 599) category = `Provider service error (HTTP ${error.status}); retryable after recovery.`;
     else category = "Provider rejected the request.";
@@ -170,7 +185,7 @@ export function toCleanError(error: unknown, operation: string): Error {
 export async function* streamQuality(
   systemPrompt: string,
   userPrompt: string,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; simulationNarration?: boolean },
 ): AsyncIterable<string> {
   let meaningful = false;
   try {
@@ -182,6 +197,7 @@ export async function* streamQuality(
       config: {
         systemInstruction: systemPrompt,
         maxOutputTokens: QUALITY_MAX_TOKENS,
+        ...(options?.simulationNarration ? simulationThinking(QUALITY_MODEL) : {}),
         httpOptions: buildHttpOptions(false),
         ...(options?.signal ? { abortSignal: options.signal } : {}),
       },
@@ -221,6 +237,7 @@ export async function* streamQuality(
         config: {
           systemInstruction: systemPrompt,
           maxOutputTokens: QUALITY_MAX_TOKENS,
+          ...(options?.simulationNarration ? simulationThinking(QUALITY_MODEL) : {}),
           httpOptions: buildHttpOptions(false),
           ...(options?.signal ? { abortSignal: options.signal } : {}),
         },
@@ -250,7 +267,7 @@ export async function* streamQuality(
 export async function callFast(
   systemPrompt: string,
   userPrompt: string,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; simulationInterpretation?: boolean },
 ): Promise<string> {
   const startedAt = performance.now();
   try {
@@ -261,8 +278,14 @@ export async function callFast(
       contents: userPrompt,
       config: {
         systemInstruction: systemPrompt,
-        maxOutputTokens: FAST_MAX_TOKENS,
-        httpOptions: buildHttpOptions(true),
+        maxOutputTokens: options?.simulationInterpretation ? Math.min(FAST_MAX_TOKENS, 2048) : FAST_MAX_TOKENS,
+        ...(options?.simulationInterpretation ? {
+          ...simulationThinking(FAST_MODEL),
+          responseMimeType: "application/json",
+        } : {}),
+        // A simulation has a deterministic fallback. Do not multiply the
+        // request deadline or quota consumption on this interactive path.
+        httpOptions: buildHttpOptions(!options?.simulationInterpretation),
         ...(options?.signal ? { abortSignal: options.signal } : {}),
       },
     });
@@ -272,6 +295,10 @@ export async function callFast(
       throw new IncompleteCompletionError(reason);
     }
     console.info(`[gemini] callFast completed elapsedMs=${Math.round(performance.now() - startedAt)} timeoutMs=${REQUEST_TIMEOUT_MS}`);
+    if (options?.simulationInterpretation) {
+      const usage = response.usageMetadata;
+      console.info(`[gemini] simulation interpretation tokens input=${usage?.promptTokenCount ?? 0} thoughts=${usage?.thoughtsTokenCount ?? 0} output=${usage?.candidatesTokenCount ?? 0}`);
+    }
     return (response.text ?? "").trim();
   } catch (error) {
     const clean = toCleanError(error, "callFast");

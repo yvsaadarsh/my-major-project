@@ -117,6 +117,32 @@ async function main() {
       })()) === "");
   }
 
+  // The latency profile is opt-in. Other features retain their request config.
+  {
+    const { client, calls } = fakeClient({});
+    __setClientFactoryForTests(() => client as never);
+    await callFast("S", "U", { simulationInterpretation: true });
+    const cfg = calls.generate[0].config;
+    check("simulation interpretation requests JSON", cfg.responseMimeType === "application/json");
+    check("simulation interpretation caps output and uses only one attempt",
+      Number(cfg.maxOutputTokens) <= 2048 && (cfg.httpOptions as {retryOptions: {attempts: number}}).retryOptions.attempts === 1);
+    const expectedLevel = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"].includes(FAST_MODEL) ? "MINIMAL" : ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview"].includes(FAST_MODEL) ? "LOW" : undefined;
+    check("simulation interpretation uses supported thinking level", (cfg.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedLevel);
+    await callFast("S", "U");
+    check("ordinary fast calls have no simulation settings", calls.generate[1].config.thinkingConfig === undefined && calls.generate[1].config.responseMimeType === undefined);
+    for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk;
+    const expectedQuality = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"].includes(QUALITY_MODEL) ? "MINIMAL" : ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview"].includes(QUALITY_MODEL) ? "LOW" : undefined;
+    check("simulation narration uses supported thinking level", (calls.stream[0].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality);
+    for await (const chunk of streamQuality("S", "U")) void chunk;
+    check("ordinary quality calls have no simulation settings", calls.stream[1].config.thinkingConfig === undefined);
+    const fallback = fakeClient({onStream: () => { throw new ApiError({message: "private-sentinel", status: 504}); }});
+    __setClientFactoryForTests(() => fallback.client as never);
+    for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk;
+    check("simulation narration fallback preserves thinking level and one attempt",
+      (fallback.calls.generate[0].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality && (fallback.calls.generate[0].config.httpOptions as {retryOptions: {attempts: number}}).retryOptions.attempts === 1);
+    check("504 is classified as gateway timeout", toCleanError(new ApiError({message: "private-sentinel", status: 504}), "callFast").message.includes("gateway timeout (HTTP 504)"));
+  }
+
   // ── callFast: error classification (no retry for auth/malformed) ────────────
   async function callFastThrowing(err: unknown): Promise<string> {
     const { client } = fakeClient({ onGenerate: () => err as Error });
