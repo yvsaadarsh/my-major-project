@@ -281,7 +281,7 @@ async function main() {
     __setClientFactoryForTests(() => f.client as never);
     let message = "";
     let yielded = false;
-    try { for await (const _chunk of streamQuality("SYS", "USER")) yielded = true; }
+    try { for await (const chunk of streamQuality("SYS", "USER")) { void chunk; yielded = true; } }
     catch (e) { message = (e as Error).message; }
     check("failed/incomplete fallback emits no text and never repeats",
       !yielded && !!message && !message.includes("private-sentinel") && f.calls.generate.length === 1);
