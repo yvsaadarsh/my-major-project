@@ -1,4 +1,9 @@
 {
   "installCommand": "npm install",
-  "buildCommand": "npm run build"
+  "buildCommand": "npm run build",
+  "git": {
+    "deploymentEnabled": {
+      "finalisation/phase-5-streaming-fallback": false
+    }
+  }
 }

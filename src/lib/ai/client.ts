@@ -14,14 +14,14 @@
  *
  * ## Reliability
  *
- * Every call is bounded two ways, using the SDK's own documented options (no
- * hand-rolled second retry layer — that would multiply attempts):
+ * Requests use the SDK's bounded timeout and retry options:
  *   - `httpOptions.timeout` caps each request (env `GEMINI_TIMEOUT_MS`).
  *   - `httpOptions.retryOptions` retries ONLY transient failures (timeout 408,
  *     transient 5xx; never quota 429) a small, bounded number of times with the
  *     SDK's exponential backoff. Malformed (400) and auth/permission (401/403)
  *     failures are never retried. Streaming disables retries so a partially
- *     emitted response is never duplicated.
+ *     emitted response is never duplicated. Before any text is emitted, a
+ *     transient 5xx may use one buffered quality-model request (no SDK retry).
  */
 
 import { GoogleGenAI, ApiError } from "@google/genai";
@@ -130,7 +130,7 @@ export function toCleanError(error: unknown, operation: string): Error {
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403) category = "Provider rejected the API key or permission.";
     else if (error.status === 429) category = "Provider rate limited the request (429). No quota retry performed.";
-    else if (error.status >= 500) category = "Provider service error; retryable after recovery.";
+    else if (error.status >= 500 && error.status <= 599) category = `Provider service error (HTTP ${error.status}); retryable after recovery.`;
     else category = "Provider rejected the request.";
   } else if (error instanceof Error) {
     if (error.name === "AbortError" || /timed? ?out|deadline|abort/i.test(error.message)) category = "AI request timed out or was cancelled.";
@@ -143,8 +143,10 @@ export function toCleanError(error: unknown, operation: string): Error {
 /**
  * Stream a high-quality completion, yielding text as it arrives.
  *
- * Bounded by `REQUEST_TIMEOUT_MS`; retries are disabled here so a partially
- * emitted response is never duplicated. Pass `options.signal` to cancel —
+ * Each provider attempt is bounded by `REQUEST_TIMEOUT_MS`. Streaming and its
+ * optional one-shot buffered fallback both disable SDK retries. Only an explicit
+ * transient 5xx before meaningful text is emitted can trigger the fallback.
+ * Pass `options.signal` to cancel —
  * abandoning iteration returns the SDK iterator. Provider cancellation and
  * billing cessation are not guaranteed by that local cleanup.
  *
@@ -156,7 +158,9 @@ export async function* streamQuality(
   userPrompt: string,
   options?: { signal?: AbortSignal },
 ): AsyncIterable<string> {
+  let meaningful = false;
   try {
+    options?.signal?.throwIfAborted();
     const client = getClient();
     const stream = await client.models.generateContentStream({
       model: QUALITY_MODEL,
@@ -170,7 +174,6 @@ export async function* streamQuality(
     });
 
     let completed = false;
-    let meaningful = false;
     let pendingWhitespace = "";
     for await (const chunk of stream) {
       const reason = chunk.candidates?.[0]?.finishReason;
@@ -187,7 +190,38 @@ export async function* streamQuality(
     if (!meaningful) throw new Error("Empty AI response.");
     if (!completed) throw new Error("Gemini stream ended without a completion marker.");
   } catch (error) {
-    throw toCleanError(error, "streamQuality");
+    // A fallback is a second provider request, not a retry loop. Never restart
+    // after yielding prose, on quota/auth/malformed errors, or after cancellation.
+    if (meaningful || options?.signal?.aborted ||
+        !(error instanceof ApiError) ||
+        ![500, 502, 503, 504].includes(error.status)) {
+      throw toCleanError(error, "streamQuality");
+    }
+
+    console.info(`[gemini] Streaming HTTP ${error.status} before output; attempting one buffered quality completion.`);
+    try {
+      options?.signal?.throwIfAborted();
+      const result = await getClient().models.generateContent({
+        model: QUALITY_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          maxOutputTokens: QUALITY_MAX_TOKENS,
+          httpOptions: buildHttpOptions(false),
+          ...(options?.signal ? { abortSignal: options.signal } : {}),
+        },
+      });
+      options?.signal?.throwIfAborted();
+      if (result.candidates?.[0]?.finishReason !== "STOP") {
+        throw new Error("Gemini buffered completion incomplete.");
+      }
+      const text = result.text;
+      if (!text?.trim()) throw new Error("Empty AI response.");
+      console.info("[gemini] Buffered quality completion succeeded.");
+      yield text;
+    } catch (fallbackError) {
+      throw toCleanError(fallbackError, "streamQuality");
+    }
   }
 }
 

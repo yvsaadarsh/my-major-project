@@ -225,6 +225,96 @@ async function main() {
     try { await operation(); } catch (e) { message = (e as Error).message; }
     check("factory configuration failure is normalized", message.includes("failed") && !message.includes("private-config-sentinel"));
   }
+  // Buffered quality fallback is only allowed once, before meaningful output.
+  async function collectQuality(signal?: AbortSignal): Promise<string> {
+    let acc = "";
+    for await (const chunk of streamQuality("SYS", "USER", {signal})) acc += chunk;
+    return acc;
+  }
+  for (const status of [500, 502, 503, 504]) {
+    const f = fakeClient({
+      onStream: () => (async function* () {
+        yield {text: "  "};
+        throw new ApiError({message: "private-stream-sentinel", status});
+      })(),
+      onGenerate: () => ({text: "Complete fallback", candidates: [{finishReason: "STOP"}]}),
+    });
+    __setClientFactoryForTests(() => f.client as never);
+    check(`HTTP ${status}: complete buffered text only`, await collectQuality() === "Complete fallback");
+    check(`HTTP ${status}: exactly one stream + one buffered call`, f.calls.stream.length === 1 && f.calls.generate.length === 1);
+    const arg = f.calls.generate[0];
+    check(`HTTP ${status}: preserves quality model, prompt, budget and disables retry`,
+      arg.model === QUALITY_MODEL && arg.contents === "USER" && arg.config.systemInstruction === "SYS" &&
+      arg.config.maxOutputTokens === f.calls.stream[0].config.maxOutputTokens &&
+      (arg.config.httpOptions as {retryOptions: {attempts: number}}).retryOptions.attempts === 1);
+  }
+  for (const status of [400, 401, 403, 404, 408, 429, 501]) {
+    const f = fakeClient({onStream: () => { throw new ApiError({message: "private-sentinel", status}); }});
+    __setClientFactoryForTests(() => f.client as never);
+    let message = "";
+    try { await collectQuality(); } catch (e) { message = (e as Error).message; }
+    check(`HTTP ${status}: no buffered fallback or raw provider content`,
+      f.calls.stream.length === 1 && f.calls.generate.length === 0 && !!message && !message.includes("private-sentinel"));
+  }
+  {
+    const f = fakeClient({onStream: () => (async function* () {
+      yield {text: "partial"};
+      throw new ApiError({message: "private-sentinel", status: 503});
+    })()});
+    __setClientFactoryForTests(() => f.client as never);
+    let rejected = false;
+    try { await collectQuality(); } catch { rejected = true; }
+    check("mid-stream 503: no duplicate generation", rejected && f.calls.generate.length === 0);
+  }
+  for (const result of [
+    {text: "partial", candidates: [{finishReason: "MAX_TOKENS"}]},
+    {text: "partial", candidates: [{finishReason: "SAFETY"}]},
+    {text: "partial", candidates: []},
+    {text: "  ", candidates: [{finishReason: "STOP"}]},
+    new ApiError({message: "private-sentinel", status: 429}),
+    new ApiError({message: "private-sentinel", status: 503}),
+  ]) {
+    const f = fakeClient({
+      onStream: () => { throw new ApiError({message: "private-sentinel", status: 503}); },
+      onGenerate: () => result,
+    });
+    __setClientFactoryForTests(() => f.client as never);
+    let message = "";
+    let yielded = false;
+    try { for await (const _chunk of streamQuality("SYS", "USER")) yielded = true; }
+    catch (e) { message = (e as Error).message; }
+    check("failed/incomplete fallback emits no text and never repeats",
+      !yielded && !!message && !message.includes("private-sentinel") && f.calls.generate.length === 1);
+    if (result instanceof ApiError && result.status === 429)
+      check("fallback quota error is distinguishable", message.includes("429"));
+  }
+  {
+    const controller = new AbortController();
+    const f = fakeClient({onStream: () => {
+      controller.abort();
+      throw new ApiError({message: "private-sentinel", status: 503});
+    }});
+    __setClientFactoryForTests(() => f.client as never);
+    let rejected = false;
+    try { await collectQuality(controller.signal); } catch { rejected = true; }
+    check("aborted stream: no fallback request", rejected && f.calls.generate.length === 0);
+  }
+  {
+    const controller = new AbortController();
+    const f = fakeClient({
+      onStream: () => { throw new ApiError({message: "private-sentinel", status: 503}); },
+      onGenerate: () => {
+        controller.abort();
+        return {text: "cancelled", candidates: [{finishReason: "STOP"}]};
+      },
+    });
+    __setClientFactoryForTests(() => f.client as never);
+    let rejected = false;
+    try { await collectQuality(controller.signal); } catch { rejected = true; }
+    check("fallback cancellation propagated and no text emitted", rejected && f.calls.generate.length === 1 &&
+      f.calls.generate[0].config.abortSignal === controller.signal);
+  }
+
   const savedKey = process.env.GEMINI_API_KEY;
   const savedFetch = globalThis.fetch;
   try {
@@ -247,6 +337,20 @@ async function main() {
       try { await callFast("S", "U"); } catch (e) { message = (e as Error).message; }
       check(`actual SDK ${status}: exactly one transport request`, requests === 1, String(requests));
       check(`actual SDK ${status}: no raw provider output`, !!message && !message.includes("private-response-sentinel"));
+    }
+    // Real SDK transport (intercepted fetch): a failed streaming request falls
+    // back to exactly one non-streaming completion, with no network access.
+    {
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        urls.push(String(input));
+        if (urls.length === 1) return new Response(JSON.stringify({error: {code: 503, message: "private-response-sentinel"}}), {status: 503, headers: {"content-type": "application/json"}});
+        return new Response(JSON.stringify({candidates: [{content: {role: "model", parts: [{text: "Buffered SDK result"}]}, finishReason: "STOP"}]}), {status: 200, headers: {"content-type": "application/json"}});
+      }) as typeof fetch;
+      __setClientFactoryForTests(() => new GoogleGenAI({apiKey: "fake-key-only-never-sent"}));
+      const result = await collectQuality();
+      check("actual SDK: streaming to buffered transport exactly once", urls.length === 2 && urls[0].includes("streamGenerateContent") && urls[1].includes(":generateContent"));
+      check("actual SDK: complete fallback output", result === "Buffered SDK result");
     }
     for (const streamed of [false, true]) {
       let requests = 0;
