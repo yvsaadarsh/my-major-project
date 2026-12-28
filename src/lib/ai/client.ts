@@ -187,6 +187,53 @@ export async function* streamQuality(
   userPrompt: string,
   options?: { signal?: AbortSignal; simulationNarration?: boolean },
 ): AsyncIterable<string> {
+  // Simulation narration is returned inside a JSON object over the same
+  // streaming profile proven by the interpretation call. Buffer fully before
+  // yielding the validated prose; other quality callers are unchanged.
+  if (options?.simulationNarration) {
+    const startedAt = performance.now();
+    try {
+      options.signal?.throwIfAborted();
+      const stream = await getClient().models.generateContentStream({
+        model: QUALITY_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          maxOutputTokens: Math.min(QUALITY_MAX_TOKENS, 2048),
+          ...simulationThinking(QUALITY_MODEL),
+          responseMimeType: "application/json",
+          httpOptions: buildHttpOptions(false),
+          ...(options.signal ? { abortSignal: options.signal } : {}),
+        },
+      });
+      let raw = "";
+      let completed = false;
+      let firstTextMs: number | undefined;
+      for await (const chunk of stream) {
+        options.signal?.throwIfAborted();
+        const reason = chunk.candidates?.[0]?.finishReason;
+        if (reason && reason !== "STOP") throw new IncompleteCompletionError(reason);
+        if (reason === "STOP") completed = true;
+        if (chunk.text) {
+          if (firstTextMs === undefined && chunk.text.trim()) firstTextMs = Math.round(performance.now() - startedAt);
+          raw += chunk.text;
+        }
+      }
+      options.signal?.throwIfAborted();
+      if (!completed) throw new IncompleteCompletionError(undefined);
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || !("narration" in parsed) ||
+          typeof parsed.narration !== "string" || !parsed.narration.trim() ||
+          parsed.narration.length > 8000) throw new Error("Invalid simulation narration");
+      console.info(`[gemini] simulation streaming narration completed elapsedMs=${Math.round(performance.now() - startedAt)} firstTextMs=${firstTextMs ?? -1}`);
+      yield parsed.narration.trim();
+      return;
+    } catch (error) {
+      const clean = toCleanError(error, "simulationNarration");
+      console.error(`[gemini] ${clean.message} elapsedMs=${Math.round(performance.now() - startedAt)} timeoutMs=${REQUEST_TIMEOUT_MS} cancelled=${options.signal?.aborted === true}`);
+      throw clean;
+    }
+  }
   let meaningful = false;
   try {
     options?.signal?.throwIfAborted();
@@ -197,7 +244,6 @@ export async function* streamQuality(
       config: {
         systemInstruction: systemPrompt,
         maxOutputTokens: QUALITY_MAX_TOKENS,
-        ...(options?.simulationNarration ? simulationThinking(QUALITY_MODEL) : {}),
         httpOptions: buildHttpOptions(false),
         ...(options?.signal ? { abortSignal: options.signal } : {}),
       },
@@ -237,7 +283,6 @@ export async function* streamQuality(
         config: {
           systemInstruction: systemPrompt,
           maxOutputTokens: QUALITY_MAX_TOKENS,
-          ...(options?.simulationNarration ? simulationThinking(QUALITY_MODEL) : {}),
           httpOptions: buildHttpOptions(false),
           ...(options?.signal ? { abortSignal: options.signal } : {}),
         },

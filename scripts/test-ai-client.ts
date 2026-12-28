@@ -131,16 +131,26 @@ async function main() {
     check("simulation interpretation uses supported thinking level", (cfg.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedLevel);
     await callFast("S", "U");
     check("ordinary fast calls have no simulation settings", calls.generate[0].config.thinkingConfig === undefined && calls.generate[0].config.responseMimeType === undefined);
-    for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk;
+    const narrationClient = fakeClient({onStream: () => (async function* () {
+      yield {text: '{"narration":"Health unchanged.'};
+      yield {text: ' Safe to proceed."}', candidates:[{finishReason:"STOP"}]};
+    })()});
+    __setClientFactoryForTests(() => narrationClient.client as never);
+    let narration = "";
+    for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) narration += chunk;
+    check("simulation narration unwraps complete JSON prose", narration === "Health unchanged. Safe to proceed.");
     const expectedQuality = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"].includes(QUALITY_MODEL) ? "MINIMAL" : ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview"].includes(QUALITY_MODEL) ? "LOW" : undefined;
-    check("simulation narration uses supported thinking level", (calls.stream[1].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality);
+    check("simulation narration uses supported thinking level", (narrationClient.calls.stream[0].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality);
+    const narrationConfig = narrationClient.calls.stream[0].config;
+    check("simulation narration requests bounded JSON with one attempt", narrationConfig.responseMimeType === "application/json" && Number(narrationConfig.maxOutputTokens) <= 2048 && (narrationConfig.httpOptions as {retryOptions:{attempts:number}}).retryOptions.attempts === 1);
+    __setClientFactoryForTests(() => client as never);
     for await (const chunk of streamQuality("S", "U")) void chunk;
-    check("ordinary quality calls have no simulation settings", calls.stream[2].config.thinkingConfig === undefined);
+    check("ordinary quality calls have no simulation settings", calls.stream[1].config.thinkingConfig === undefined && calls.stream[1].config.responseMimeType === undefined);
     const fallback = fakeClient({onStream: () => { throw new ApiError({message: "private-sentinel", status: 504}); }});
     __setClientFactoryForTests(() => fallback.client as never);
-    for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk;
-    check("simulation narration fallback preserves thinking level and one attempt",
-      (fallback.calls.generate[0].config.thinkingConfig as {thinkingLevel?: string} | undefined)?.thinkingLevel === expectedQuality && (fallback.calls.generate[0].config.httpOptions as {retryOptions: {attempts: number}}).retryOptions.attempts === 1);
+    let failed = false;
+    try { for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk; } catch { failed = true; }
+    check("simulation narration failure does not retry buffered transport", failed && fallback.calls.stream.length === 1 && fallback.calls.generate.length === 0);
     check("504 is classified as gateway timeout", toCleanError(new ApiError({message: "private-sentinel", status: 504}), "callFast").message.includes("gateway timeout (HTTP 504)"));
   }
 
@@ -429,6 +439,22 @@ async function main() {
       check("actual SDK simulation: exactly one streaming transport request", urls.length === 1 && urls[0].includes("streamGenerateContent"));
       check("actual SDK simulation: decodes complete structured JSON", result.status === "simulated" && result.interpretedIntent === "Evaluate completion");
       check("actual SDK simulation: requests JSON MIME type", configs[0]?.responseMimeType === "application/json");
+    }
+    // The narration uses the same actual SDK JSON streaming path and never
+    // exposes JSON envelopes or incomplete / invalid prose to the route.
+    for (const raw of ['{"narration":"Before and after: 100. No change."}', '{"narration":42}', '{"narration":"  "}', '{"narration":']) {
+      let requests = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests++;
+        if (!String(input).includes("streamGenerateContent") || JSON.parse(String(init?.body)).generationConfig.responseMimeType !== "application/json") throw new Error("Wrong transport");
+        return new Response(`data: ${JSON.stringify({candidates:[{content:{role:"model",parts:[{text:raw}]},finishReason:"STOP"}]})}\n\n`, {status:200,headers:{"content-type":"text/event-stream"}});
+      }) as typeof fetch;
+      __setClientFactoryForTests(() => new GoogleGenAI({apiKey:"fake-key-only-never-sent"}));
+      let output = "";
+      let rejected = false;
+      try { for await (const part of streamQuality("S","U",{simulationNarration:true})) output += part; } catch { rejected = true; }
+      const valid = raw.includes("Before and after");
+      check(`actual SDK simulation narration: ${valid ? "valid prose" : "invalid prose rejected"}`, requests === 1 && (valid ? output === "Before and after: 100. No change." && !rejected : rejected && output === ""));
     }
     // Real SDK transport (intercepted fetch): a failed streaming request falls
     // back to exactly one non-streaming completion, with no network access.
