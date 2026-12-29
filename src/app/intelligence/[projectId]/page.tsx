@@ -752,6 +752,7 @@ export default function ProjectIntelligencePage() {
           {/* ── What-If Simulation Workspace ──────────────────────────── */}
           {projectId && (
             <SimulationWorkspace
+              key={`${organization?.id ?? ""}:${projectId}:${refreshToken}`}
               projectId={projectId}
               role={role}
               onApplied={() => setRefreshToken((t) => t + 1)}
