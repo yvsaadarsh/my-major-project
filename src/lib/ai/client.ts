@@ -194,30 +194,62 @@ export async function* streamQuality(
     const startedAt = performance.now();
     try {
       options.signal?.throwIfAborted();
-      const stream = await getClient().models.generateContentStream({
-        model: QUALITY_MODEL,
-        contents: userPrompt,
-        config: {
-          systemInstruction: systemPrompt,
-          maxOutputTokens: Math.min(QUALITY_MAX_TOKENS, 2048),
-          ...simulationThinking(QUALITY_MODEL),
-          responseMimeType: "application/json",
-          httpOptions: buildHttpOptions(false),
-          ...(options.signal ? { abortSignal: options.signal } : {}),
-        },
-      });
+      const client = getClient();
+      const config = {
+        systemInstruction: systemPrompt,
+        maxOutputTokens: Math.min(QUALITY_MAX_TOKENS, 2048),
+        ...simulationThinking(QUALITY_MODEL),
+        responseMimeType: "application/json",
+        httpOptions: buildHttpOptions(false),
+        ...(options.signal ? { abortSignal: options.signal } : {}),
+      };
       let raw = "";
       let completed = false;
       let firstTextMs: number | undefined;
-      for await (const chunk of stream) {
-        options.signal?.throwIfAborted();
-        const reason = chunk.candidates?.[0]?.finishReason;
-        if (reason && reason !== "STOP") throw new IncompleteCompletionError(reason);
-        if (reason === "STOP") completed = true;
-        if (chunk.text) {
-          if (firstTextMs === undefined && chunk.text.trim()) firstTextMs = Math.round(performance.now() - startedAt);
-          raw += chunk.text;
+      let transport = "streaming";
+      try {
+        const stream = await client.models.generateContentStream({
+          model: QUALITY_MODEL,
+          contents: userPrompt,
+          config,
+        });
+        for await (const chunk of stream) {
+          options.signal?.throwIfAborted();
+          const reason = chunk.candidates?.[0]?.finishReason;
+          if (reason && reason !== "STOP") throw new IncompleteCompletionError(reason);
+          if (reason === "STOP") completed = true;
+          if (chunk.text) {
+            if (firstTextMs === undefined && chunk.text.trim()) firstTextMs = Math.round(performance.now() - startedAt);
+            raw += chunk.text;
+          }
         }
+      } catch (error) {
+        // Unlike general streamQuality callers, simulation narration never
+        // yields any partial prose: the whole JSON is buffered and validated.
+        // Discard incomplete internal bytes on an explicit transient 5xx; one
+        // alternate completion cannot duplicate user-visible output. A STOP,
+        // cancellation, quota/auth failure or exhausted budget still forbids it.
+        const remaining = Math.floor(REQUEST_TIMEOUT_MS - (performance.now() - startedAt));
+        const status = error instanceof ApiError ? error.status : undefined;
+        const recoverable = !completed && !options.signal?.aborted && remaining > 0 &&
+          status !== undefined && [500, 502, 503, 504].includes(status);
+        console.info(`[gemini] simulation narration stream failure status=${status ?? "unknown"} partial=${raw.trim().length > 0} completed=${completed} cancelled=${options.signal?.aborted === true} recovery=${recoverable}`);
+        if (!recoverable) throw error;
+        console.info(`[gemini] simulation narration streaming HTTP ${status}; discarding internal buffer and attempting one buffered JSON completion.`);
+        raw = "";
+        options.signal?.throwIfAborted();
+        const result = await client.models.generateContent({
+          model: QUALITY_MODEL,
+          contents: userPrompt,
+          config: { ...config, httpOptions: { ...config.httpOptions, timeout: Math.min(remaining, 20_000) } },
+        });
+        options.signal?.throwIfAborted();
+        if (result.candidates?.[0]?.finishReason !== "STOP") {
+          throw new IncompleteCompletionError(result.candidates?.[0]?.finishReason);
+        }
+        raw = result.text ?? "";
+        completed = true;
+        transport = "buffered";
       }
       options.signal?.throwIfAborted();
       if (!completed) throw new IncompleteCompletionError(undefined);
@@ -225,7 +257,7 @@ export async function* streamQuality(
       if (!parsed || typeof parsed !== "object" || !("narration" in parsed) ||
           typeof parsed.narration !== "string" || !parsed.narration.trim() ||
           parsed.narration.length > 8000) throw new Error("Invalid simulation narration");
-      console.info(`[gemini] simulation streaming narration completed elapsedMs=${Math.round(performance.now() - startedAt)} firstTextMs=${firstTextMs ?? -1}`);
+      console.info(`[gemini] simulation ${transport} narration completed elapsedMs=${Math.round(performance.now() - startedAt)} firstTextMs=${firstTextMs ?? -1}`);
       yield parsed.narration.trim();
       return;
     } catch (error) {
@@ -389,3 +421,4 @@ export function isAiConfigured(): boolean {
   const apiKey = process.env.GEMINI_API_KEY;
   return typeof apiKey === "string" && apiKey.trim().length > 0;
 }
+
