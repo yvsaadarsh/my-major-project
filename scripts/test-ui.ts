@@ -261,6 +261,74 @@ async function main() {
   await act(async () => streamController.error(new Error("provider interrupted")));
   check(interrupted.result.current.state === "unavailable" && interrupted.result.current.forecast === "", "interrupted forecast discards incomplete text");
   cleanup();
+  // Task selectors use names, not manual database IDs. Test the actual
+  // workspace component and its unchanged simulate payload without Gemini.
+  const { SimulationWorkspace } = await import("../src/components/simulation/SimulationWorkspace");
+  let sentChanges: unknown[] = [];
+  let taskReadFailure = false;
+  let requestsMade: string[] = [];
+  globalThis.fetch = (async (url: string, options: RequestInit) => {
+    requestsMade.push(url);
+    if (url.endsWith("/simulate")) {
+      sentChanges.push(JSON.parse(String(options.body)).change);
+      return new Response(JSON.stringify({status:"needs_clarification",clarificationQuestion:"Review selection?"}));
+    }
+    if (url === "/api/v1/projects")
+      return new Response(JSON.stringify({projects:[{id:"p",name:"Current project"},{id:"other",name:"Other project"}]}));
+    if (url.endsWith("/other/tasks"))
+      return new Response(JSON.stringify({tasks:[{id:"external",title:"External task",status:"TODO"}]}));
+    if (url.endsWith("/p/tasks")) {
+      if (taskReadFailure) return new Response(JSON.stringify({error:{code:"test",message:"Tasks unavailable"}}),{status:503});
+      return new Response(JSON.stringify({tasks:[{id:"t1",title:"Database integration",status:"TODO"},{id:"t2",title:"Review",status:"DONE"}]}));
+    }
+    throw new Error("Unexpected test request");
+  }) as typeof fetch;
+  const workspace = render(React.createElement(SimulationWorkspace,{projectId:"p",role:"ADMIN",onApplied(){}}));
+  await act(async()=>{});
+  const selector = workspace.getByRole("combobox",{name:"Task",exact:true}) as HTMLSelectElement;
+  check(selector.options.length===3 && selector.options[1].textContent?.includes("Database integration"),"task dropdown displays tenant/project task names");
+  check((workspace.getByRole("button",{name:"Run simulation"}) as HTMLButtonElement).disabled,"cannot simulate before selecting a task");
+  fireEvent.change(workspace.getByRole("textbox",{name:"Describe the scenario"}),{target:{value:"Complete Database integration"}});
+  fireEvent.change(selector,{target:{value:"t1"}});
+  await act(async()=>fireEvent.click(workspace.getByRole("button",{name:"Run simulation"})));
+  check(JSON.stringify(sentChanges[0])===JSON.stringify({type:"task_status",taskId:"t1",status:"DONE"}),"named selector sends exact task ID in unchanged payload");
+  cleanup();
+
+  for(const type of ["task_reassign","task_due_date","task_remove"]) {
+    const w=render(React.createElement(SimulationWorkspace,{projectId:"p",role:"ADMIN",onApplied(){}}));
+    fireEvent.change(w.getByRole("combobox",{name:"Change type"}),{target:{value:type}});
+    await act(async()=>{});
+    check((w.getByRole("combobox",{name:"Task",exact:true}) as HTMLSelectElement).options.length===3,`${type} uses named task dropdown`);
+    cleanup();
+  }
+  const dep=render(React.createElement(SimulationWorkspace,{projectId:"p",role:"ADMIN",onApplied(){}}));
+  fireEvent.change(dep.getByRole("combobox",{name:"Change type"}),{target:{value:"dependency_add"}});
+  await act(async()=>{});
+  fireEvent.change(dep.getByRole("textbox",{name:"Describe the scenario"}),{target:{value:"Create external dependency"}});
+  fireEvent.change(dep.getByRole("combobox",{name:"Source task",exact:true}),{target:{value:"t1"}});
+  fireEvent.change(dep.getByRole("combobox",{name:"Target task",exact:true}),{target:{value:"t1"}});
+  check((dep.getByRole("button",{name:"Run simulation"}) as HTMLButtonElement).disabled,"duplicate dependency endpoints are rejected");
+  fireEvent.change(dep.getByRole("combobox",{name:"Target task project"}),{target:{value:"other"}});
+  check((dep.getByRole("button",{name:"Run simulation"}) as HTMLButtonElement).disabled,"project switch resets selected endpoint");
+  await act(async()=>{});
+  fireEvent.change(dep.getByRole("combobox",{name:"Target task",exact:true}),{target:{value:"external"}});
+  await act(async()=>fireEvent.click(dep.getByRole("button",{name:"Run simulation"})));
+  check(JSON.stringify(sentChanges[1])===JSON.stringify({type:"dependency_add",sourceTaskId:"t1",targetTaskId:"external",depType:"BLOCKS"}),"cross-project dependency keeps both exact IDs");
+  cleanup();
+  taskReadFailure=true;
+  const failed=render(React.createElement(SimulationWorkspace,{projectId:"p",role:"ADMIN",onApplied(){}}));
+  await act(async()=>{});
+  check((failed.getByRole("combobox",{name:"Task",exact:true}) as HTMLSelectElement).disabled,"failed task list cannot be submitted");
+  check(!!failed.getByRole("alert"),"task load failure is visible");
+  taskReadFailure=false;
+  await act(async()=>fireEvent.click(failed.getByRole("button",{name:"Retry"})));
+  check(!(failed.getByRole("combobox",{name:"Task",exact:true}) as HTMLSelectElement).disabled,"retry recovers task selector");
+  cleanup();
+  requestsMade=[];
+  const member=render(React.createElement(SimulationWorkspace,{projectId:"p",role:"MEMBER",onApplied(){}}));
+  await act(async()=>{});
+  check(member.queryByRole("heading",{name:"What-If Simulation"}) === null && requestsMade.length===0,"member has no simulation controls or task picker requests");
+  cleanup();
   console.log(`${passed} UI regression checks passed`);
 }
 main().catch((error) => {

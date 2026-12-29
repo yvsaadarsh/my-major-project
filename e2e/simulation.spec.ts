@@ -22,7 +22,7 @@ test("simulation workspace renders with its expected controls [no AI needed]", a
   await expect(page.locator("textarea").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Run simulation" })).toBeVisible();
   // The change-type select offers all eight supported change types.
-  const changeType = page.locator("select").first();
+  const changeType = page.getByRole("combobox", {name:"Change type", exact:true});
   await expect(changeType).toBeVisible();
   for (const label of [
     "Change task status",
@@ -52,8 +52,9 @@ async function previewInBrowser(page: import("@playwright/test").Page, projectId
   await page.goto(`/intelligence/${projectId}`);
   await expect(page.getByRole("heading", {name: "What-If Simulation"})).toBeVisible();
   await page.locator("textarea").first().fill("Mark this task as done");
-  await page.getByPlaceholder("Paste the task ID").fill(taskId);
-  await page.locator("select").nth(1).selectOption("DONE");
+  await expect(page.getByRole("combobox", {name:"Task",exact:true}).locator("option",{hasText:"Browser simulation task"})).toHaveCount(1);
+  await page.getByRole("combobox",{name:"Task",exact:true}).selectOption(taskId);
+  await page.getByRole("combobox",{name:"New status",exact:true}).selectOption("DONE");
   const result = page.waitForResponse(r => r.url().endsWith(`/projects/${projectId}/simulate`) && r.request().method() === "POST");
   await page.getByRole("button", {name: "Run simulation"}).click();
   const response = await result;

@@ -14,6 +14,8 @@ import {
   type SimulationChange,
 } from "@/lib/ui/api-client";
 import { errorMessage } from "@/lib/ui/error-message";
+import { useApiQuery } from "@/lib/ui/use-api-query";
+import type { Project, Task } from "@/lib/ui/api-client";
 import { SimulationResultPanel } from "./SimulationDiff";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -193,14 +195,69 @@ function Field({
   );
 }
 
+/** The display label is a task title; only its stable ID is sent to the
+ * existing simulation API. Each request uses the existing tenant-guarded list. */
+function TaskPicker({
+  label, projectId, value, onChange, disabled, otherProjects = false,
+}: {
+  label: string;
+  projectId: string;
+  value: string;
+  onChange: (id: string) => void;
+  disabled: boolean;
+  otherProjects?: boolean;
+}) {
+  const [selectedProject, setSelectedProject] = useState(projectId);
+  const projects = useApiQuery<{projects: Pick<Project, "id" | "name">[]}>(
+    otherProjects ? "/api/v1/projects" : null, "Could not load projects.",
+  );
+  const tasks = useApiQuery<{tasks: Pick<Task, "id" | "title" | "status">[]}>(
+    `/api/v1/projects/${encodeURIComponent(selectedProject)}/tasks`, "Could not load tasks.",
+  );
+  const options = tasks.data?.tasks ?? [];
+  const duplicateTitles = new Set(options.filter((task, index) =>
+    options.findIndex(other => other.title === task.title) !== index).map(task => task.title));
+  return (
+    <div className="space-y-2">
+      {otherProjects && (
+        <Field label={`${label} project`}>
+          <select aria-label={`${label} project`} className={SELECT_CLS}
+            value={selectedProject} disabled={disabled || projects.loading || !!projects.error}
+            onChange={e => { setSelectedProject(e.target.value); onChange(""); }}>
+            {!projects.data?.projects.some(p => p.id === projectId) && <option value={projectId}>Current project</option>}
+            {projects.data?.projects.map(p => <option key={p.id} value={p.id}>{p.name}{p.id === projectId ? " (current)" : ""}</option>)}
+          </select>
+          {projects.error && <p role="alert" className="mt-1 text-xs text-rose-300">{projects.error} <button type="button" onClick={() => void projects.reload()} className="underline">Retry</button></p>}
+        </Field>
+      )}
+      <Field label={label}>
+        <select aria-label={label} className={SELECT_CLS}
+          value={options.some(task => task.id === value) ? value : ""}
+          disabled={disabled || tasks.loading || !!tasks.error || options.length === 0}
+          onChange={e => onChange(e.target.value)}>
+          <option value="">{tasks.loading ? "Loading tasks…" : tasks.error ? "Tasks unavailable" : options.length === 0 ? "No tasks in this project" : "Select a task"}</option>
+          {options.map(task => (
+            <option key={task.id} value={task.id}>{task.title} — {task.status.replaceAll("_", " ")}{duplicateTitles.has(task.title) ? ` (${task.id})` : ""}</option>
+          ))}
+        </select>
+        {tasks.error && <p role="alert" className="mt-1 text-xs text-rose-300">{tasks.error} <button type="button" onClick={() => void tasks.reload()} className="underline">Retry</button></p>}
+      </Field>
+    </div>
+  );
+}
+
 // ── Dynamic change fields ─────────────────────────────────────────────────────
 
 function ChangeFields({
   form,
   setForm,
+  projectId,
+  disabled,
 }: {
   form: ChangeForm;
   setForm: React.Dispatch<React.SetStateAction<ChangeForm>>;
+  projectId: string;
+  disabled: boolean;
 }) {
   function set<K extends keyof ChangeForm>(key: K, value: ChangeForm[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -210,16 +267,10 @@ function ChangeFields({
     case "task_status":
       return (
         <>
-          <Field label="Task ID">
-            <input
-              className={INPUT_CLS}
-              placeholder="Paste the task ID"
-              value={form.taskId}
-              onChange={(e) => set("taskId", e.target.value)}
-            />
-          </Field>
+          <TaskPicker label="Task" projectId={projectId} value={form.taskId} onChange={id => set("taskId", id)} disabled={disabled} />
           <Field label="New status">
             <select
+              aria-label="New status"
               className={SELECT_CLS}
               value={form.status}
               onChange={(e) => set("status", e.target.value as TaskStatus)}
@@ -237,14 +288,7 @@ function ChangeFields({
     case "task_reassign":
       return (
         <>
-          <Field label="Task ID">
-            <input
-              className={INPUT_CLS}
-              placeholder="Paste the task ID"
-              value={form.taskId}
-              onChange={(e) => set("taskId", e.target.value)}
-            />
-          </Field>
+          <TaskPicker label="Task" projectId={projectId} value={form.taskId} onChange={id => set("taskId", id)} disabled={disabled} />
           <Field label="Assignee user ID (leave blank to unassign)">
             <input
               className={INPUT_CLS}
@@ -259,14 +303,7 @@ function ChangeFields({
     case "task_due_date":
       return (
         <>
-          <Field label="Task ID">
-            <input
-              className={INPUT_CLS}
-              placeholder="Paste the task ID"
-              value={form.taskId}
-              onChange={(e) => set("taskId", e.target.value)}
-            />
-          </Field>
+          <TaskPicker label="Task" projectId={projectId} value={form.taskId} onChange={id => set("taskId", id)} disabled={disabled} />
           <Field label="New due date (leave blank to remove)">
             <input
               type="datetime-local"
@@ -340,14 +377,7 @@ function ChangeFields({
 
     case "task_remove":
       return (
-        <Field label="Task ID">
-          <input
-            className={INPUT_CLS}
-            placeholder="Paste the task ID to remove"
-            value={form.taskId}
-            onChange={(e) => set("taskId", e.target.value)}
-          />
-        </Field>
+        <TaskPicker label="Task" projectId={projectId} value={form.taskId} onChange={id => set("taskId", id)} disabled={disabled} />
       );
 
     case "milestone_date":
@@ -376,22 +406,8 @@ function ChangeFields({
       return (
         <>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Source task ID">
-              <input
-                className={INPUT_CLS}
-                placeholder="Paste the source task ID"
-                value={form.sourceTaskId}
-                onChange={(e) => set("sourceTaskId", e.target.value)}
-              />
-            </Field>
-            <Field label="Target task ID">
-              <input
-                className={INPUT_CLS}
-                placeholder="Paste the target task ID"
-                value={form.targetTaskId}
-                onChange={(e) => set("targetTaskId", e.target.value)}
-              />
-            </Field>
+            <TaskPicker label="Source task" projectId={projectId} value={form.sourceTaskId} onChange={id => set("sourceTaskId", id)} disabled={disabled} otherProjects />
+            <TaskPicker label="Target task" projectId={projectId} value={form.targetTaskId} onChange={id => set("targetTaskId", id)} disabled={disabled} otherProjects />
           </div>
           <Field label="Dependency type">
             <select
@@ -625,6 +641,7 @@ export function SimulationWorkspace({
               </div>
               <textarea
                 className={`${INPUT_CLS} min-h-[80px] resize-y`}
+                aria-label="Describe the scenario"
                 placeholder="e.g. &ldquo;What if we mark the API integration task as done and move the deadline to next Friday?&rdquo;"
                 maxLength={SCENARIO_MAX}
                 value={scenario}
@@ -637,6 +654,7 @@ export function SimulationWorkspace({
             <div>
               <p className={LABEL_CLS}>Change type</p>
               <select
+                aria-label="Change type"
                 className={SELECT_CLS}
                 value={form.type}
                 onChange={(e) =>
@@ -662,7 +680,7 @@ export function SimulationWorkspace({
               className="space-y-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3"
               aria-label={`Fields for ${CHANGE_TYPE_LABELS[form.type]}`}
             >
-              <ChangeFields form={form} setForm={setForm} />
+              <ChangeFields key={form.type} form={form} setForm={setForm} projectId={projectId} disabled={simulating} />
             </div>
 
             {/* Simulate button */}
