@@ -157,16 +157,32 @@ async function main() {
     const bufferedConfig = fallback.calls.generate[0].config;
     const bufferedHttp = bufferedConfig.httpOptions as {timeout:number;retryOptions:{attempts:number}};
     check("simulation buffered fallback retains JSON and thinking policy with bounded timeout, no SDK retries", bufferedConfig.responseMimeType === "application/json" && JSON.stringify(bufferedConfig.thinkingConfig) === JSON.stringify(narrationConfig.thinkingConfig) && bufferedHttp.timeout > 0 && bufferedHttp.timeout <= Math.min(20_000, REQUEST_TIMEOUT_MS) && bufferedHttp.retryOptions.attempts === 1);
-    for (const status of [400, 401, 403, 429, 503]) {
+    for (const status of [400, 401, 403, 429]) {
       const f = fakeClient({onStream: () => (async function* () {
-        if (status === 503) yield {text:'{"narration":"Partial'};
+        yield {text:'{"narration":"Partial'};
         throw new ApiError({message:"private-sentinel",status});
       })()});
       __setClientFactoryForTests(() => f.client as never);
       let failed = false, output = "";
       try { for await (const part of streamQuality("S","U",{simulationNarration:true})) output += part; } catch { failed = true; }
-      check(`simulation narration HTTP ${status}: no retry for auth/quota/malformed or partial stream`, failed && output === "" && f.calls.stream.length === 1 && f.calls.generate.length === 0);
+      check(`simulation narration HTTP ${status}: no retry for auth/quota/malformed, even with partial private buffer`, failed && output === "" && f.calls.stream.length === 1 && f.calls.generate.length === 0);
     }
+    const partial = fakeClient({
+      onStream: () => (async function* () {yield {text:'{"narration":"Discard this'};throw new ApiError({message:"private-sentinel",status:503});})(),
+      onGenerate: () => ({text:'{"narration":"Only complete alternate result."}',candidates:[{finishReason:"STOP"}]}),
+    });
+    __setClientFactoryForTests(() => partial.client as never);
+    let partialRecovered = "";
+    for await (const part of streamQuality("S","U",{simulationNarration:true})) partialRecovered += part;
+    check("simulation narration discards private partial bytes on 503 and emits only validated alternate output",partialRecovered==="Only complete alternate result."&&partial.calls.stream.length===1&&partial.calls.generate.length===1);
+    const completed = fakeClient({onStream: () => (async function* () {
+      yield {text:'{"narration":"Complete"}',candidates:[{finishReason:"STOP"}]};
+      throw new ApiError({message:"private-sentinel",status:503});
+    })()});
+    __setClientFactoryForTests(() => completed.client as never);
+    let stopped = false, stoppedOutput = "";
+    try { for await (const part of streamQuality("S","U",{simulationNarration:true})) stoppedOutput += part; } catch { stopped=true; }
+    check("simulation narration never restarts after STOP even on later transient failure",stopped&&stoppedOutput===""&&completed.calls.generate.length===0);
     for (const response of [
       {text:'{"narration":"Incomplete"}',candidates:[{finishReason:"MAX_TOKENS"}]},
       {text:'{"narration":""}',candidates:[{finishReason:"STOP"}]},
