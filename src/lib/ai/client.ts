@@ -224,13 +224,19 @@ export async function* streamQuality(
           }
         }
       } catch (error) {
-        // Match the existing quality transport recovery policy. Never restart
-        // after any meaningful model output, cancellation, quota/auth failure,
-        // incomplete completion, or exhaustion of the original time budget.
+        // Unlike general streamQuality callers, simulation narration never
+        // yields any partial prose: the whole JSON is buffered and validated.
+        // Discard incomplete internal bytes on an explicit transient 5xx; one
+        // alternate completion cannot duplicate user-visible output. A STOP,
+        // cancellation, quota/auth failure or exhausted budget still forbids it.
         const remaining = Math.floor(REQUEST_TIMEOUT_MS - (performance.now() - startedAt));
-        if (raw.trim() || completed || options.signal?.aborted || remaining <= 0 ||
-            !(error instanceof ApiError) || ![500, 502, 503, 504].includes(error.status)) throw error;
-        console.info(`[gemini] simulation narration streaming HTTP ${error.status} before output; attempting one buffered JSON completion.`);
+        const status = error instanceof ApiError ? error.status : undefined;
+        const recoverable = !completed && !options.signal?.aborted && remaining > 0 &&
+          status !== undefined && [500, 502, 503, 504].includes(status);
+        console.info(`[gemini] simulation narration stream failure status=${status ?? "unknown"} partial=${raw.trim().length > 0} completed=${completed} cancelled=${options.signal?.aborted === true} recovery=${recoverable}`);
+        if (!recoverable) throw error;
+        console.info(`[gemini] simulation narration streaming HTTP ${status}; discarding internal buffer and attempting one buffered JSON completion.`);
+        raw = "";
         options.signal?.throwIfAborted();
         const result = await client.models.generateContent({
           model: QUALITY_MODEL,
