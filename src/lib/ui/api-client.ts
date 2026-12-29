@@ -343,6 +343,7 @@ export type ChangeDescription = {
 export type SimulateResult =
   | {
       status: "simulated";
+      aiProvenance?: { interpretation: "gemini" | "fallback"; narration: "gemini" | "fallback" };
       interpretedIntent: string;
       /**
        * The Zod-validated change the server simulated, including any schema
@@ -358,6 +359,8 @@ export type SimulateResult =
        * server, never from anything the client supplied.
        */
       snapshotToken: string;
+      proposalToken: string;
+      reviewedAt: string;
     }
   | {
       status: "needs_clarification";
@@ -409,7 +412,11 @@ export type PolicyDraft = {
 /**
  * Full success response from POST /api/v1/automations/interpret.
  * On 422 the server returns { error: "unsupported", message }.
- * On 502 the server returns { error: "ai_error", message }.
+ * On 501 the server returns { error: "ai_not_configured", message } — the same
+ * shape the simulate route uses, meaning AI is switched off for this
+ * deployment rather than failing, so retrying will not help.
+ * On 502 the server returns { error: "ai_error", message } — a genuine
+ * upstream failure, which may succeed on retry.
  */
 export type InterpretResult = {
   draft: PolicyDraft;

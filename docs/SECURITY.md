@@ -5,30 +5,36 @@ plus the known gaps to close before production.
 
 ## Threat model
 
-Assume hostile tenants, compromised user sessions, and malicious input. The core
-guarantee is: **a member of organization A can never read or mutate data in
-organization B**, through any path (API, search, dashboards, exports).
+Assume hostile tenants, compromised user sessions, and malicious input. The isolation requirement is that an organization membership must not grant
+access to another organization's records. Scoped handlers and composite foreign
+keys enforce this in the implemented paths; targeted tests are evidence for
+those paths, not a proof covering every possible request or concurrency schedule.
 
 ## Tenant isolation (defense in depth)
 
 **Layer 1 — database structure.** Org-owned child rows carry `organization_id` and
 reference their parents via **composite foreign keys** `(id, organization_id)`.
 Postgres itself rejects a task whose `(project_id, organization_id)` pair does not
-match an existing project row. Cross-tenant references are structurally impossible,
-not merely discouraged.
+match an existing project row. These composite constraints reject the covered
+cross-tenant parent/child relationships; other references still require the
+application checks described below. This is not PostgreSQL Row-Level Security
+(RLS), and no RLS implementation or RLS test is claimed.
 
 **Layer 2 — server-derived tenant context.** `requireTenantContext()`
 (`src/lib/auth/context.ts`) resolves the active organization from the **signed
 session cookie**, then confirms the user has an ACTIVE membership in it. The client
 cannot supply or override the organization id.
 
-**Layer 3 — scoped queries.** Reads/writes go through helpers in
-`src/lib/tenant/queries.ts` that always filter by `organizationId`, returning 404
+**Layer 3 — scoped queries.** Tenant helpers in
+`src/lib/tenant/queries.ts` filter by `organizationId`, returning 404
 (not 403) when a resource is absent from the caller's tenant — avoiding existence
-leaks.
+leaks. Direct Prisma calls must enforce the equivalent tenant scope; helper
+existence alone does not prove every query is safe.
 
-**Layer 4 — the guard wrapper.** `withTenantGuard(permission, handler)` ensures no
-handler can accidentally skip auth, tenant resolution, or permission checks.
+**Layer 4 — the guard wrapper.** Handlers wrapped in
+`withTenantGuard(permission, handler)` receive authentication, tenant resolution
+and permission checks. New routes must opt into the correct guard; the helper
+does not automatically secure an unwrapped route.
 
 ## Authentication
 
@@ -37,12 +43,11 @@ handler can accidentally skip auth, tenant resolution, or permission checks.
 - **Passwords:** bcrypt, cost 12. Never stored or logged in plaintext.
 - **Registration/login:** validated with Zod; emails normalized to lowercase.
 
-### Cookie hardening — action required
+### Cookie hardening
 
-`sessionCookieOptions()` currently sets `secure: false` for local HTTP
-development. **Before any HTTPS/production deployment, set `secure: true`** (ideally
-gated on `NODE_ENV === "production"`). Consider also `SameSite=Strict` for the
-session cookie if no cross-site flows are required.
+`sessionCookieOptions()` sets `secure: true` when `NODE_ENV=production` and
+allows local HTTP in development. Cookies are host-only, HTTP-only and
+SameSite=Lax; logout clears the same cookie attributes.
 
 ## Authorization
 
@@ -50,14 +55,21 @@ session cookie if no cross-site flows are required.
 - A single matrix in `src/lib/rbac.ts` maps each role to explicit permissions
   (e.g. `projects:create`, `tasks:assign`, `members:manage`).
 - `assertPermission(role, permission)` throws `403 forbidden` when denied.
+  Unknown/malformed runtime roles receive no permission and a controlled 403,
+  rather than an undefined-map-entry exception.
 - `canManageRole` prevents privilege escalation (only ADMIN manages roles).
-- `assertNotLastActiveAdmin` prevents an org from being left with no admin.
+- Member role/removal routes lock the organization row, revalidate the active
+  administrator, and run `assertNotLastActiveAdmin` and the write in the same
+  transaction. This serializes concurrent demotion/removal requests.
 - The UI hides unpermitted actions (`src/lib/ui/permissions.ts`) but the **server
   is authoritative** — the UI check is convenience, not enforcement.
 
 ## Input handling & error hygiene
 
-- Every mutating request body is validated by a Zod schema before use.
+- `parseJson` validates schema-bound request bodies before handler use.
+  Identifier-only and bodyless mutations instead rely on authorization/reference
+  checks.
+  New or changed handlers must preserve the appropriate validation boundary.
 - `handleApiError` returns structured, safe JSON. Stack traces, SQL errors and
   internal details are never sent to clients (unknown errors → generic 500).
 - Responses are `Cache-Control: no-store` to avoid caching tenant data.
@@ -230,3 +242,68 @@ Cookie `secure` was already correct (`secure: process.env.NODE_ENV === "producti
 - [ ] Structured audit logging for role-change / invite / delete.
 - [ ] Dependency vulnerability scanning in CI.
 - [x] Security headers (CSP, HSTS, X-Content-Type-Options, Referrer-Policy).
+
+## Phase 2 concurrency guarantees (2026-11-03)
+
+- Ordinary member task-status updates include the current assignee in the SQL
+  write predicate. A reassignment between authorization and writing yields
+  `409 assignment_changed` with no task activity write.
+- Competing member-management requests serialize per organization. An actor
+  demoted/disabled while waiting receives `409 membership_changed`; the existing
+  `409 last_admin`, self-demotion and self-removal guards remain.
+- Failed-login updates lock the account row and fold each failure into freshly
+  read state. Successful login clears stored lockout fields unconditionally,
+  rather than trusting the pre-password-check snapshot.
+- Password rotation compares the verified hash and epoch in the write predicate,
+  increments the epoch atomically, and returns `409 password_changed` without a
+  new cookie for a stale concurrent request. Existing session verification rejects
+  earlier epochs. Organization creation retains the verified session epoch when
+  issuing its replacement cookie.
+- `normalizeRole` returns null for unknown/missing roles; `can` grants no
+  presentation permissions for that state. Valid role grants are unchanged.
+
+These guarantees were tested using real PostgreSQL and application handlers.
+The test harness supplies only Next's request-cookie transport; it does not mock
+Prisma, authentication, JWTs, permissions or password hashing. See
+[Phase 2 report](PHASE-2-IMPLEMENTATION-REPORT.md) for evidence and limits.
+This does not certify all in-flight authorization changes, unrelated graph-write
+races, or simulation Apply; those are outside this focused patch.
+
+## Phase 3 proposal and mutation integrity
+
+Simulation approval now uses a purpose-separated HMAC over the exact reviewed
+change and its tenant/project/reviewer context, plus a 15-minute expiry. The
+state digest is not a cryptographic authorization credential. Apply requires
+server permissions independently, including ordinary `tasks:delete` permission
+for task removal; a manager's simulation permission cannot bypass that rule.
+
+One-time consumption uses the existing audit primary key inside the mutation
+transaction. Do not delete consumption records while their signed tokens can
+still be valid. Required task-status automations now share the ordinary/Apply
+transaction; a persistence failure rolls back their claims and effects as well
+as the task and audit. Scheduled health narration retains its separate existing
+behavior. No provider requests occur in the task mutation transaction.
+
+The protocol protects one successful consumption per token, including after a
+return to prior state. An **unconsumed** token can still match identical restored
+content during its validity window; this is content-based concurrency, not an
+append-only revision counter. Every Apply revalidates the current relevant
+state and business rules. Full details and test boundaries are in the
+[Phase 3 report](PHASE-3-IMPLEMENTATION-REPORT.md).
+
+## Guarded integrated testing (Phase 5)
+
+Mutable browser tests require the fail-closed configuration in `e2e/safety.ts`:
+explicit test mode, a uniquely named and acknowledged disposable database,
+loopback database and HTTP application origins, actual connected database identity
+verification, and an initially empty migrated database. Playwright cannot reuse
+an arbitrary running server. The harness seeds and starts a production-mode local
+server with the verified database, blank Gemini key and new session secret;
+global setup checks invocation metadata before login. No review or shared
+configuration is a valid substitute. See [Phase 5 report](PHASE-5-INTEGRATED-AUDIT-REPORT.md)
+for negative tests, fresh-database commands and exact execution boundaries.
+
+AI routes forward request cancellation to the SDK. Prose response cancellation
+also aborts the local upstream signal. Mocked transport verifies this propagation;
+it does not establish provider-side cancellation timing or billing cessation.
+No live model or hosted-security certification follows from these tests.

@@ -5,12 +5,11 @@ import { useEffect, useState } from "react";
 /**
  * Lifecycle of the trajectory forecast.
  *
- * `insufficient` is distinct from `hidden`: the project is real but too young or
- * too small to forecast, which the user should be told plainly rather than left
- * wondering why the section is empty. `hidden` still covers every failure and
- * the not-configured (501) case, so a missing key degrades to nothing at all.
+ * `insufficient` is distinct from `unconfigured`: the project is real but too young or
+ * too small to forecast. `unconfigured` covers only the not-configured (501) case.
+ * Other failures are visible and can be retried with Refresh.
  */
-export type ForecastState = "loading" | "streaming" | "done" | "insufficient" | "hidden";
+export type ForecastState = "loading" | "streaming" | "done" | "insufficient" | "unconfigured" | "unavailable";
 
 /**
  * Stream the trajectory forecast for one project.
@@ -22,8 +21,7 @@ export type ForecastState = "loading" | "streaming" | "done" | "insufficient" | 
  *
  * Response shape: a `text/plain` token stream on success; a small JSON body
  * (`{ insufficient: true }`) when the project has too little history to
- * project from; any other non-OK status (including 501 "AI not configured")
- * collapses to `hidden`.
+ * project from; 501 reports an unconfigured feature; other failures become `unavailable`.
  */
 export function useForecastStream(projectId: string | undefined, refreshToken = 0) {
   const [forecast, setForecast] = useState("");
@@ -48,10 +46,10 @@ export function useForecastStream(projectId: string | undefined, refreshToken = 
           { cache: "no-store", credentials: "include", signal: controller.signal },
         );
 
-        // 501 (no key) and every other failure collapse to the same outcome: the
-        // section is not rendered.
+        // Keep all unavailable states visible; no automatic retries.
+        if (controller.signal.aborted) return;
         if (!response.ok || !response.body) {
-          setState("hidden");
+          setState(response.status === 501 ? "unconfigured" : "unavailable");
           return;
         }
 
@@ -60,7 +58,7 @@ export function useForecastStream(projectId: string | undefined, refreshToken = 
           const payload = (await response.json().catch(() => null)) as
             | { insufficient?: boolean }
             | null;
-          setState(payload?.insufficient ? "insufficient" : "hidden");
+          setState(payload?.insufficient ? "insufficient" : "unavailable");
           return;
         }
 
@@ -75,19 +73,21 @@ export function useForecastStream(projectId: string | undefined, refreshToken = 
           if (done) {
             break;
           }
+          if (controller.signal.aborted) return;
           // `stream: true` so a multi-byte character split across two chunks is
           // not decoded into a replacement character.
           accumulated += decoder.decode(value, { stream: true });
           setForecast(accumulated);
         }
 
+        if (controller.signal.aborted) return;
         accumulated += decoder.decode();
         setForecast(accumulated);
-        setState(accumulated.trim().length > 0 ? "done" : "hidden");
+        setState(accumulated.trim().length > 0 ? "done" : "unavailable");
       } catch {
         // Includes the abort below, where the component no longer exists and the
         // state setter is a no-op.
-        setState("hidden");
+        if (!controller.signal.aborted) { setForecast(""); setState("unavailable"); }
       }
     })();
 

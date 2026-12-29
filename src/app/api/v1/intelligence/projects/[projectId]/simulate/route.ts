@@ -1,32 +1,10 @@
-/**
- * POST /api/v1/intelligence/projects/:projectId/simulate
- *
- * What-If Simulation — Feature 1, Phases 3+4.
- *
- * Flow:
- *   1. Auth + permission guard (projects:simulate — ADMIN/MANAGER only).
- *   2. Parse and Zod-validate the request body.
- *   3. Load project snapshot (tenant-scoped, same loader as forecast/narrative).
- *   4. AI Call 1 (Haiku/callFast) — interpret the scenario.
- *      → If needs_clarification: return early with the question.
- *   5. Deterministic simulation engine — clone state, apply change, recompute
- *      health, produce diff. All numbers computed here, never by the model.
- *   6. AI Call 2 (Sonnet/streamQuality buffered) — narrate the diff.
- *      → Falls back to a deterministic summary if Call 2 fails.
- *   7. Return full JSON result: diff + narration + snapshotToken.
- *
- * P0 rules enforced:
- *   - No DB writes. Simulation is purely read + in-memory.
- *   - healthDelta, severity, verdict come from the engine — never from model output.
- *   - Model output from Call 1 is Zod-validated before use.
- *   - snapshotToken is project.updatedAt.toISOString() — passed to the client
- *     so it can send it back with the Apply request for stale-write detection.
- *   - Tenant isolation: loadProjectIntelligenceSnapshot 404s for wrong-tenant IDs.
- */
+/** Read-only review: repeatable-read snapshot, validated deterministic diff,
+ * optional AI narration, and a signed, expiring proposal. No proposal row is
+ * written until Apply consumes its unique nonce as the simulation audit ID. */
 
 import { z } from "zod";
 
-import { ApiError, json, parseJson } from "@/lib/api/http";
+import { json, parseJson } from "@/lib/api/http";
 import { withTenantGuard, type RouteContext } from "@/lib/api/tenant-guard";
 import {
   callFast,
@@ -37,24 +15,22 @@ import {
 } from "@/lib/ai";
 import { Permission } from "@/lib/rbac";
 import { simulationRequestSchema } from "@/lib/validators";
-import { loadProjectIntelligenceSnapshot } from "@/lib/intelligence/project-snapshot";
-import { snapshotTokenFromSnapshot } from "@/lib/intelligence/snapshot-token";
+import { prisma } from "@/lib/db";
+import { readReview, validateReview } from "@/lib/simulation/review";
+import { signProposal } from "@/lib/simulation/proposal";
 import { runSimulation } from "@/lib/domain/simulation/engine";
-import {
-  describeChange,
-  summarizeChange,
-} from "@/lib/domain/simulation/describe-change";
+import { describeChange } from "@/lib/domain/simulation/describe-change";
 
 // ─── Call 1 output schema (model output is untrusted; validate before use) ───
 
 const interpretResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("simulated"),
-    interpretedIntent: z.string().min(1).max(400),
+    interpretedIntent: z.string().trim().min(1).max(400),
   }),
   z.object({
     status: z.literal("needs_clarification"),
-    clarificationQuestion: z.string().min(1).max(400),
+    clarificationQuestion: z.string().trim().min(1).max(400),
   }),
 ]);
 
@@ -95,10 +71,6 @@ export const POST = withTenantGuard<{ projectId: string }>(
     const { projectId } = await context.params;
     const now = new Date();
 
-    if (!isAiConfigured()) {
-      return json({ error: "AI not configured" }, 501);
-    }
-
     // ── 1. Parse + validate request body ──────────────────────────────────────
     //
     // Any `snapshotToken` the client sends is deliberately ignored. The token
@@ -108,15 +80,18 @@ export const POST = withTenantGuard<{ projectId: string }>(
     const { scenario, change } = body;
 
     // ── 2. Load tenant-scoped snapshot (404 for wrong-tenant project) ─────────
-    const snapshot = await loadProjectIntelligenceSnapshot(
-      tenant.tenantId,
-      projectId,
-      now,
-    );
+    const review = await prisma.$transaction(async tx => {
+      // Enforce preview read-only at PostgreSQL as well as in application code.
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      const loaded = await readReview(tx, tenant.tenantId, projectId, change, now);
+      await validateReview(tx, tenant.tenantId, projectId, change, loaded);
+      return loaded;
+    }, { isolationLevel: "RepeatableRead" });
+    const snapshot = review.snapshot;
 
     // ── 3. AI Call 1 — interpret the scenario ────────────────────────────────
     //
-    // Haiku is fast enough to sit on the request path. The model output is
+    // The fast model is quick enough to sit on the request path. The model output is
     // Zod-validated before any logic branches on it, so a hallucinated field
     // cannot affect downstream behaviour.
     // The structured change is included, not just its type: without the target
@@ -127,7 +102,6 @@ export const POST = withTenantGuard<{ projectId: string }>(
       scenario,
       changeType: change.type,
       change: describeChange(change),
-      changeSummary: summarizeChange(change),
       projectContext: {
         name: snapshot.project.name,
         healthScore: snapshot.health.score,
@@ -136,15 +110,21 @@ export const POST = withTenantGuard<{ projectId: string }>(
       },
     });
 
-    let interpretedIntent = "";
+    let interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
+    let interpretationRequestFailed = false;
+    const aiProvenance = { interpretation: "fallback", narration: "fallback" };
 
-    try {
-      const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage);
+    if (isAiConfigured()) try {
+      const raw = await callFast(SIMULATION_INTERPRET_SYSTEM, call1UserMessage, {
+        signal: request.signal,
+        simulationInterpretation: true,
+      });
       const parsed = interpretResultSchema.safeParse(JSON.parse(raw));
 
       if (!parsed.success) {
         // Model returned malformed JSON. Treat as a soft failure: proceed with
         // a generic intent rather than blocking the simulation entirely.
+        console.warn("[simulate] AI interpretation schema validation failed");
         interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
       } else if (parsed.data.status === "needs_clarification") {
         return json({
@@ -153,11 +133,15 @@ export const POST = withTenantGuard<{ projectId: string }>(
         });
       } else {
         interpretedIntent = parsed.data.interpretedIntent;
+        aiProvenance.interpretation = "gemini";
       }
     } catch (error) {
       // Call 1 failure is non-fatal: we can still run the deterministic engine
       // and return a result with a fallback narration.
-      console.error("[simulate] Call 1 (interpret) failed", error);
+      interpretationRequestFailed = !(error instanceof SyntaxError);
+      console.error(error instanceof SyntaxError
+        ? "[simulate] AI interpretation JSON parse failed"
+        : "[simulate] AI interpretation request failed (see Gemini client diagnostic)");
       interpretedIntent = `Evaluate the impact of a ${change.type} change.`;
     }
 
@@ -168,10 +152,10 @@ export const POST = withTenantGuard<{ projectId: string }>(
 
     // ── 5. AI Call 2 — narrate the diff ──────────────────────────────────────
     //
-    // Quality model (Sonnet) for prose. Buffered — the client needs the full
+    // Quality model for prose. Buffered — the client needs the full
     // JSON (diff + narration) before it can render the Decision Center.
     // Falls back to a deterministic summary if the upstream call fails.
-    let narration: string;
+    let narration = deterministicNarration(interpretedIntent, change.type, diff.healthDelta, diff.severity, diff.verdict);
 
     const call2UserMessage = JSON.stringify({
       scenario,
@@ -194,10 +178,14 @@ export const POST = withTenantGuard<{ projectId: string }>(
       signalChanges: diff.signalChanges,
     });
 
-    try {
+    if (isAiConfigured() && !interpretationRequestFailed && !request.signal.aborted) try {
       narration = await collectStream(
-        streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage),
+        streamQuality(SIMULATION_NARRATE_SYSTEM, call2UserMessage, {
+          signal: request.signal,
+          simulationNarration: true,
+        }),
       );
+      if (narration) aiProvenance.narration = "gemini";
       if (!narration) {
         narration = deterministicNarration(
           interpretedIntent,
@@ -207,10 +195,10 @@ export const POST = withTenantGuard<{ projectId: string }>(
           diff.verdict,
         );
       }
-    } catch (error) {
+    } catch {
       // PDF plan: "Narration fallback if Call 2 fails — return deterministic
       // diff with fallback text." Simulation result is still valid and usable.
-      console.error("[simulate] Call 2 (narrate) failed", error);
+      console.error("[simulate] AI narration unavailable");
       narration = deterministicNarration(
         interpretedIntent,
         change.type,
@@ -222,25 +210,17 @@ export const POST = withTenantGuard<{ projectId: string }>(
 
     // ── 6. Return result ──────────────────────────────────────────────────────
     //
-    // snapshotToken is a fingerprint of `snapshot` — the exact state the diff
-    // was computed from — so the relationship between the simulated state and
-    // the token is total: equal tokens mean nothing the simulation reads has
-    // changed. Apply recomputes it from the live database inside its
-    // transaction and rejects a mismatch.
-    //
-    // `change` is the Zod-validated structured change, echoed so the review
-    // panel shows what the server actually parsed (schema defaults included)
-    // and the client sends that same object back to Apply. The narration and
-    // interpreted intent remain descriptive only — neither determines which
-    // mutation executes.
     return json({
       status: "simulated",
+      aiProvenance,
       interpretedIntent,
       change,
       changeDescription: describeChange(change),
       diff,
       narration,
-      snapshotToken: snapshotTokenFromSnapshot(snapshot),
+      snapshotToken: review.token,
+      proposalToken: signProposal({ organizationId: tenant.tenantId, projectId, actorUserId: tenant.user.id, change, snapshotToken: review.token, reviewedAt: now.toISOString() }),
+      reviewedAt: now.toISOString(),
     });
   },
 );

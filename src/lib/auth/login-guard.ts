@@ -125,45 +125,44 @@ export async function applyLoginFailure(
   user: { id: string } & LockoutColumns,
   now: Date,
 ): Promise<LockoutState> {
-  const next = registerFailure(toLockoutState(user), now);
-
-  await prisma.user.update({
-    data: {
-      failedLoginCount: next.failedCount,
-      lastFailedLoginAt: next.lastFailedAt,
-      lockedUntil: next.lockedUntil,
-    },
-    where: { id: user.id },
+  return prisma.$transaction(async (tx) => {
+    // Read after acquiring the row lock. Every worker folds its failure into
+    // the latest committed state, including rolling-window/backoff policy.
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+    const current = await tx.user.findUniqueOrThrow({ where: { id: user.id } });
+    const eventTime = new Date(Math.max(now.getTime(), current.lastFailedLoginAt?.getTime() ?? 0));
+    const next = registerFailure(toLockoutState(current), eventTime);
+    await tx.user.update({
+      data: {
+        failedLoginCount: next.failedCount,
+        lastFailedLoginAt: next.lastFailedAt,
+        lockedUntil: next.lockedUntil,
+      },
+      where: { id: user.id },
+    });
+    return next;
   });
-
-  return next;
 }
 
 /**
  * Clear lockout state after a successful sign-in and stamp the login time.
  *
- * We only write when there is something to clear. A user who signs in cleanly
- * every day should not generate a pointless UPDATE of three null columns on
- * every request — but `lastLoginAt` is always worth recording, so the write
- * happens either way and simply carries fewer changes in the common case.
+ * Clear the stored state unconditionally: failures may have committed after
+ * the caller loaded its account snapshot. The UPDATE serializes with failure
+ * transactions on the same user row.
  */
 export async function applyLoginSuccess(
   user: { id: string } & LockoutColumns,
   now: Date,
 ): Promise<LockoutState> {
   const cleared = registerSuccess();
-  const hadFailures =
-    user.failedLoginCount !== 0 || user.lockedUntil !== null || user.lastFailedLoginAt !== null;
-
   await prisma.user.update({
-    data: hadFailures
-      ? {
-          failedLoginCount: cleared.failedCount,
-          lastFailedLoginAt: cleared.lastFailedAt,
-          lastLoginAt: now,
-          lockedUntil: cleared.lockedUntil,
-        }
-      : { lastLoginAt: now },
+    data: {
+      failedLoginCount: cleared.failedCount,
+      lastFailedLoginAt: cleared.lastFailedAt,
+      lastLoginAt: now,
+      lockedUntil: cleared.lockedUntil,
+    },
     where: { id: user.id },
   });
 

@@ -193,9 +193,12 @@ export const GET = withTenantGuard<Params>(
       daysEarlyOrLate,
     };
 
+    const upstreamAbort = new AbortController();
+    const upstreamSignal = AbortSignal.any([_request.signal, upstreamAbort.signal]);
     const iterator = streamQuality(
       RETROSPECTIVE_SYSTEM,
       JSON.stringify(retrospectiveContext),
+      { signal: upstreamSignal },
     )[Symbol.asyncIterator]();
 
     // Pull the first chunk eagerly so an immediate provider failure (missing key,
@@ -204,6 +207,7 @@ export const GET = withTenantGuard<Params>(
     let first: IteratorResult<string>;
     try {
       first = await iterator.next();
+      if (first.done) throw new Error("Empty AI output");
     } catch (error) {
       console.error("[retrospective] upstream failed before first chunk", error);
       throw new ApiError(
@@ -232,15 +236,15 @@ export const GET = withTenantGuard<Params>(
 
           controller.close();
         } catch (error) {
-          // Mid-stream failure: the reader already has a 200 and some prose.
-          // Close cleanly so it keeps what arrived.
+          // Abort the body so a partial completion cannot appear successful.
           console.error("[retrospective] stream ended early", error);
-          controller.close();
+          controller.error(new Error("AI response incomplete"));
         }
       },
       async cancel() {
-        // Modal closed or navigated away — stop the upstream request so a
-        // cancelled retrospective stops billing.
+        // Abort in-flight SDK reads before returning its iterator. Remote
+        // provider billing/cancellation remains outside this local guarantee.
+        upstreamAbort.abort();
         await iterator.return?.();
       },
     });

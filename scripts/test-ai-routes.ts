@@ -2,7 +2,7 @@
  * Behavioural tests for the AI layer's route handlers.
  *
  * These run the *real* route code. Only three things are swapped for test
- * doubles — Prisma, the session/tenant context, and the Anthropic client — so
+ * doubles — Prisma, the session/tenant context, and the AI client — so
  * validation, status codes, tenant scoping, streaming and the untrusted-output
  * parsing are all exercised as written.
  *
@@ -17,13 +17,17 @@ import { __session } from "@/lib/auth/context";
 import { __ai } from "@/lib/ai";
 
 import { POST as parseTask } from "@/app/api/v1/ai/parse-task/route";
+import { GET as narrative } from "@/app/api/v1/intelligence/projects/[projectId]/narrative/route";
 import { GET as forecast } from "@/app/api/v1/intelligence/projects/[projectId]/forecast/route";
 import { GET as retrospective } from "@/app/api/v1/projects/[projectId]/milestones/[milestoneId]/retrospective/route";
 import { POST as interpretPolicy } from "@/app/api/v1/automations/interpret/route";
+import { POST as createRule } from "@/app/api/v1/automations/route";
+import { PATCH as patchRule } from "@/app/api/v1/automations/[ruleId]/route";
 import { POST as simulate } from "@/app/api/v1/intelligence/projects/[projectId]/simulate/route";
 import { POST as applyChange } from "@/app/api/v1/intelligence/projects/[projectId]/apply/route";
 
 void _prisma;
+process.env.SESSION_SECRET = "mock-test-only-session-signing-key-not-a-deployment-secret";
 
 let passed = 0;
 let failed = 0;
@@ -58,6 +62,7 @@ function reset() {
   __store.activityLog.length = 0;
   __store.taskDependency.length = 0;
   __store.automationRule.length = 0;
+  __store.organizationMember.length = 0;
 
   __session.tenantId = "org_a";
   __session.role = "ADMIN";
@@ -67,6 +72,8 @@ function reset() {
   __ai.streamChunks = ["chunk-1 ", "chunk-2"];
   __ai.failFast = null;
   __ai.failStreamAt = null;
+  __ai.streamError = null;
+  __ai.waitStreamAt = null;
   __ai.lastSystem = null;
   __ai.lastUser = null;
   __ai.calls.length = 0;
@@ -137,7 +144,7 @@ async function main() {
   reset();
   __ai.configured = false;
   let res = await parseTask(postReq({ text: "ship it", projectId: "proj_a" }), ctx({}));
-  eq("501 when ANTHROPIC_API_KEY is absent", res.status, 501);
+  eq("501 when GEMINI_API_KEY is absent", res.status, 501);
 
   reset();
   __session.role = "MEMBER"; // MEMBER lacks tasks:create
@@ -228,7 +235,7 @@ async function main() {
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("422 when the model returns no JSON", res.status, 422);
-  eq("  …with the specified message", payload.error, "Could not parse task from that text");
+  eq("  …with the specified message", payload.error?.code, "ai_invalid_output");
 
   reset();
   __ai.fastReply = '{"description":"no title here"}';
@@ -257,25 +264,25 @@ async function main() {
   eq("422 on a multi-task array — never guess which one", res.status, 422);
 
   reset();
-  __ai.fastReply = '{"title":"T","priority":"bogus"}';
+  __ai.fastReply = '{"title":"Task","priority":"bogus"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("invalid priority falls back to MEDIUM", payload.priority, "MEDIUM");
 
   reset();
-  __ai.fastReply = '{"title":"T","priority":"urgent"}';
+  __ai.fastReply = '{"title":"Task","priority":"urgent"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("lowercase priority is normalized to URGENT", payload.priority, "URGENT");
 
   reset();
-  __ai.fastReply = '{"title":"T","dueDate":"next friday"}';
+  __ai.fastReply = '{"title":"Task","dueDate":"next friday"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("unparseable dueDate becomes null (never a guess)", payload.dueDate, null);
 
   reset();
-  __ai.fastReply = '{"title":"T","dueDate":"20-08-2026"}';
+  __ai.fastReply = '{"title":"Task","dueDate":"20-08-2026"}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("non-ISO dueDate is rejected", payload.dueDate, null);
@@ -287,7 +294,7 @@ async function main() {
   eq("over-long title is bounded to 180 chars", payload.title.length, 180);
 
   reset();
-  __ai.fastReply = '{"title":"T","priority":123,"notes":{"a":1},"description":false}';
+  __ai.fastReply = '{"title":"Task","priority":123,"notes":{"a":1},"description":false}';
   res = await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   payload = JSON.parse(await bodyOf(res));
   eq("wrong-typed fields degrade safely (priority)", payload.priority, "MEDIUM");
@@ -304,7 +311,7 @@ async function main() {
   // ═══════════════════════════════════════════════════════════════════════
 
   reset();
-  __ai.fastReply = '{"title":"T"}';
+  __ai.fastReply = '{"title":"Task"}';
   await parseTask(postReq({ text: "fix the login bug", projectId: "proj_a" }), ctx({}));
   const sent = __ai.lastUser ?? "";
   check("prompt carries the user's text", sent.includes("fix the login bug"));
@@ -370,7 +377,7 @@ async function main() {
   addTasks(10);
   __ai.streamChunks = ["Apollo will likely ", "finish approximately two weeks late."];
   res = await forecast(getReq(), ctx({ projectId: "proj_a" }));
-  let text = await bodyOf(res);
+  const text = await bodyOf(res);
   eq("streamed body is the concatenated chunks", text, "Apollo will likely finish approximately two weeks late.");
   eq("streams as text/plain", res.headers.get("content-type"), "text/plain; charset=utf-8");
   eq("is never cached", res.headers.get("cache-control"), "no-store");
@@ -388,9 +395,10 @@ async function main() {
   __ai.streamChunks = ["partial text survives", "never sent"];
   __ai.failStreamAt = 1; // fail mid-stream
   res = await forecast(getReq(), ctx({ projectId: "proj_a" }));
-  text = await bodyOf(res);
+  let streamRejected = false;
+  try { await bodyOf(res); } catch { streamRejected = true; }
   eq("mid-stream failure still returns 200 (status already sent)", res.status, 200);
-  eq("  …and the reader keeps the partial text", text, "partial text survives");
+  check("incomplete body rejects instead of reporting a complete response", streamRejected);
 
   // ═══════════════════════════════════════════════════════════════════════
   section("AI › forecast — what actually reaches the model");
@@ -603,7 +611,7 @@ async function main() {
   check("retrospective uses the RETROSPECTIVE system prompt", (__ai.lastSystem ?? "").includes("retrospective on a completed milestone"));
 
   reset();
-  __ai.fastReply = '{"title":"T"}';
+  __ai.fastReply = '{"title":"Task"}';
   await parseTask(postReq({ text: "x", projectId: "proj_a" }), ctx({}));
   check("parse-task uses the TASK_PARSE system prompt", (__ai.lastSystem ?? "").includes("single natural-language task description"));
 
@@ -676,7 +684,7 @@ async function main() {
   const OK_RULE = JSON.stringify({
     name: "Escalate overdue work",
     trigger: "TASK_OVERDUE",
-    condition: "priority = HIGH",
+    condition: "priority == HIGH",
     action: "NOTIFY_MANAGER",
   });
 
@@ -699,6 +707,50 @@ async function main() {
   res = await interpretPolicy(jsonReq({ policy: "notify me when tasks slip" }), ctx({}));
   eq("interpret 502 when the model call fails", res.status, 502);
   check("interpret 502 body carries ai_error", (await readJson(res)).error === "ai_error");
+
+  // Policy interpretation requires AI; deterministic simulation remains usable
+  // without it and explicitly labels fallback provenance.
+  reset();
+  __ai.configured = false;
+  res = await interpretPolicy(jsonReq({ policy: "notify me when tasks slip" }), ctx({}));
+  eq("[D-10] interpret 501 when AI is not configured", res.status, 501);
+  {
+    const body = await readJson(res);
+    eq("[D-10] interpret 501 carries ai_not_configured", body.error, "ai_not_configured");
+    check("[D-10] interpret 501 carries a message", typeof body.message === "string");
+  }
+
+  reset();
+  __ai.configured = false;
+  addTasks(2);
+  res = await simulate(
+    jsonReq({ scenario: "x", change: statusChange("task_1") }),
+    ctx({ projectId: "proj_a" }),
+  );
+  eq("[D-10] deterministic simulate works without AI", res.status, 200);
+  {
+    const body = await readJson(res);
+    eq("[D-10] simulation labels fallback interpretation", body.aiProvenance.interpretation, "fallback");
+    check("[D-10] deterministic simulation provides narration", typeof body.narration === "string");
+  }
+
+  reset();
+  __ai.configured = false;
+  addTasks(2);
+  {
+    // Both routes must agree, so assert the two bodies are identical in shape.
+    const a = await readJson(
+      await interpretPolicy(jsonReq({ policy: "notify me when tasks slip" }), ctx({})),
+    );
+    const b = await readJson(
+      await simulate(
+        jsonReq({ scenario: "x", change: statusChange("task_1") }),
+        ctx({ projectId: "proj_a" }),
+      ),
+    );
+    eq("[D-10] policy still requires configured AI", a.error, "ai_not_configured");
+    check("[D-10] deterministic simulation returns a bound proposal", b.status === "simulated" && typeof b.proposalToken === "string");
+  }
 
   reset();
   __ai.fastReply = "this is not json";
@@ -736,6 +788,154 @@ async function main() {
   );
 
   // ═══════════════════════════════════════════════════════════════════════
+  section("AI › policy activation — rules are saved as disabled drafts [D-8]");
+  // ═══════════════════════════════════════════════════════════════════════
+  //
+  // Before D-8 a saved rule was live the moment it was created: the schema
+  // default was `true` and the Policy Studio save path hardcoded `true`, so an
+  // AI-interpreted rule began executing against live project data with no dry
+  // run. Creation now produces an inert draft and activation is a separate,
+  // audited PATCH.
+
+  const RULE_BODY = {
+    name: "Escalate overdue work",
+    trigger: "TASK_OVERDUE",
+    condition: "priority == HIGH",
+    action: "NOTIFY_MANAGER",
+  };
+
+  reset();
+  res = await createRule(jsonReq(RULE_BODY), ctx({}));
+  eq("rule creation returns 201", res.status, 201);
+  {
+    const body = await readJson(res);
+    eq("[D-8] a rule created without `enabled` is DISABLED", body.automationRule?.enabled, false);
+    eq("[D-8] the stored row is disabled", __store.automationRule[0].enabled, false);
+    eq("rule is scoped to the session's tenant", __store.automationRule[0].organizationId, "org_a");
+    eq("creation wrote one audit row", __store.activityLog.length, 1);
+    eq("audit action is automation.created", __store.activityLog[0].action, "automation.created");
+    eq(
+      "[D-8] the audit row records that it was created disabled",
+      __store.activityLog[0].metadata?.enabled,
+      false,
+    );
+  }
+
+  reset();
+  res = await createRule(jsonReq({ ...RULE_BODY, sourcePolicy: "escalate overdue high priority work" }), ctx({}));
+  {
+    const body = await readJson(res);
+    eq("[D-8] an AI-origin rule (with sourcePolicy) is also disabled", body.automationRule?.enabled, false);
+    eq("sourcePolicy is still persisted", __store.automationRule[0].sourcePolicy,
+      "escalate overdue high priority work");
+  }
+
+  reset();
+  res = await createRule(jsonReq({ ...RULE_BODY, enabled: true }), ctx({}));
+  {
+    // An explicit `enabled: true` remains honoured — the fix changes the
+    // DEFAULT, it does not remove the caller's ability to opt in deliberately.
+    const body = await readJson(res);
+    eq("an explicit enabled:true is still honoured", body.automationRule?.enabled, true);
+  }
+
+  reset();
+  __session.role = "MEMBER";
+  res = await createRule(jsonReq(RULE_BODY), ctx({}));
+  eq("MEMBER cannot create a rule (403)", res.status, 403);
+  eq("no rule was stored", __store.automationRule.length, 0);
+
+  reset();
+  {
+    // A client cannot smuggle another tenant's organizationId through the body.
+    await createRule(jsonReq({ ...RULE_BODY, organizationId: "org_b" }), ctx({}));
+    eq("organizationId comes from the session, never the body",
+      __store.automationRule[0].organizationId, "org_a");
+  }
+
+  // Health-change events do not carry a task condition context. They must
+  // be authorable through the normal API without weakening task conditions.
+  const HEALTH_RULE = { ...RULE_BODY, name: "Notify on project health change", trigger: "PROJECT_HEALTH_CHANGED", condition: "" };
+  reset();
+  {
+    __ai.fastReply = JSON.stringify(HEALTH_RULE);
+    const draft = await interpretPolicy(jsonReq({ policy: "Notify manager when project health changes" }), ctx({}));
+    eq("AI health-change rule with blank condition is a valid draft", draft.status, 200);
+    eq("health interpretation stays read-only", __store.automationRule.length, 0);
+    const created = await createRule(jsonReq(HEALTH_RULE), ctx({}));
+    eq("health rule is savable through normal API", created.status, 201);
+    eq("health rule remains disabled by default", __store.automationRule[0]?.enabled, false);
+    eq("health rule preserves blank condition", __store.automationRule[0]?.condition, "");
+    const ruleId = __store.automationRule[0].id;
+    eq("health rule can be explicitly enabled", (await patchRule(jsonReq({enabled:true}), ctx({ruleId}))).status, 200);
+    eq("health rule cannot be given a task condition", (await patchRule(jsonReq({condition:"status == DONE"}), ctx({ruleId}))).status, 422);
+    eq("health rule cannot switch to task trigger without a task condition", (await patchRule(jsonReq({trigger:"TASK_STATUS_CHANGED"}), ctx({ruleId}))).status, 422);
+    eq("health rule can switch to task trigger with valid condition", (await patchRule(jsonReq({trigger:"TASK_STATUS_CHANGED",condition:"status == DONE"}), ctx({ruleId}))).status, 200);
+    eq("task rule still rejects blank condition on patch", (await patchRule(jsonReq({condition:""}), ctx({ruleId}))).status, 422);
+    eq("task rule can switch to health with explicit blank condition", (await patchRule(jsonReq({trigger:"PROJECT_HEALTH_CHANGED",condition:""}), ctx({ruleId}))).status, 200);
+  }
+  reset();
+  eq("task rule still rejects empty condition on create", (await createRule(jsonReq({...RULE_BODY,condition:""}),ctx({}))).status,422);
+  eq("health rule rejects task condition on create",(await createRule(jsonReq({...HEALTH_RULE,condition:"status == DONE"}),ctx({}))).status,422);
+  eq("invalid conditions wrote no rules",__store.automationRule.length,0);
+
+  // ── Explicit activation ───────────────────────────────────────────────────
+  reset();
+  {
+    await createRule(jsonReq(RULE_BODY), ctx({}));
+    const ruleId = __store.automationRule[0].id;
+    eq("[D-8] starts disabled", __store.automationRule[0].enabled, false);
+
+    const activate = await patchRule(jsonReq({ enabled: true }), ctx({ ruleId }));
+    eq("[D-8] explicit activation succeeds", activate.status, 200);
+    eq("[D-8] the rule is now enabled", __store.automationRule[0].enabled, true);
+    eq("activation wrote a second audit row", __store.activityLog.length, 2);
+    eq("audit action is automation.updated", __store.activityLog[1].action, "automation.updated");
+    eq(
+      "[D-8] the activation audit row records enabled=true",
+      __store.activityLog[1].metadata?.enabled,
+      true,
+    );
+    // Partial PATCH must not blank the untouched columns.
+    eq("activation preserved the rule name", __store.automationRule[0].name, RULE_BODY.name);
+    eq("activation preserved the trigger", __store.automationRule[0].trigger, RULE_BODY.trigger);
+
+    const deactivate = await patchRule(jsonReq({ enabled: false }), ctx({ ruleId }));
+    eq("deactivation succeeds", deactivate.status, 200);
+    eq("the rule is disabled again", __store.automationRule[0].enabled, false);
+  }
+
+  reset();
+  {
+    await createRule(jsonReq(RULE_BODY), ctx({}));
+    const ruleId = __store.automationRule[0].id;
+    __session.role = "MEMBER";
+    res = await patchRule(jsonReq({ enabled: true }), ctx({ ruleId }));
+    eq("MEMBER cannot activate a rule (403)", res.status, 403);
+    eq("the rule stayed disabled", __store.automationRule[0].enabled, false);
+  }
+
+  reset();
+  {
+    // Another tenant cannot activate this tenant's rule.
+    await createRule(jsonReq(RULE_BODY), ctx({}));
+    const ruleId = __store.automationRule[0].id;
+    __session.tenantId = "org_b";
+    res = await patchRule(jsonReq({ enabled: true }), ctx({ ruleId }));
+    check("cross-tenant activation is refused", res.status === 404 || res.status === 403,
+      `got ${res.status}`);
+    eq("the rule stayed disabled", __store.automationRule[0].enabled, false);
+  }
+
+  reset();
+  {
+    // The interpret endpoint must still never create a rule itself.
+    __ai.fastReply = OK_RULE;
+    await interpretPolicy(jsonReq({ policy: "escalate overdue high priority work" }), ctx({}));
+    eq("[D-8] interpreting a policy creates no rule", __store.automationRule.length, 0);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
   section("AI › simulate — guards, clarification and server-derived token");
   // ═══════════════════════════════════════════════════════════════════════
 
@@ -746,7 +946,8 @@ async function main() {
     jsonReq({ scenario: "x", change: statusChange("task_1") }),
     ctx({ projectId: "proj_a" }),
   );
-  eq("simulate 501 when the AI key is absent", res.status, 501);
+  eq("deterministic simulation works without an AI key", res.status, 200);
+  eq("absent AI is explicitly labelled fallback", (await res.json()).aiProvenance.interpretation, "fallback");
 
   reset();
   addTasks(4);
@@ -860,6 +1061,24 @@ async function main() {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
+  reset(); addTasks(4);
+  __ai.fastReply = '{"interpretedIntent":"private-task-sentinel';
+  const logged: unknown[][] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args); };
+  try { await runSimulate(statusChange("task_1")); }
+  finally { console.error = originalError; }
+  check("malformed model output is not logged", !logged.flat().map(String).join(" ").includes("private-task-sentinel"));
+
+  for (const mode of ["success", "malformed", "failure"] as const) {
+    reset(); addTasks(4);
+    __ai.fastReply = mode === "malformed" ? "{}" : JSON.stringify({status: "simulated", interpretedIntent: "Complete task_1"});
+    if (mode === "failure") { __ai.failFast = new Error("upstream"); __ai.failStreamAt = 1; __ai.streamChunks = ["partial", "never"]; }
+    const body = await runSimulate(statusChange("task_1"));
+    eq(`interpretation provenance: ${mode}`, body.aiProvenance?.interpretation, mode === "success" ? "gemini" : "fallback");
+    eq(`narration provenance: ${mode}`, body.aiProvenance?.narration, mode === "failure" ? "fallback" : "gemini");
+  }
+
   section("AI › simulate — reviewed intent matches the structured change");
   // ═══════════════════════════════════════════════════════════════════════
 
@@ -871,6 +1090,8 @@ async function main() {
     await runSimulate(statusChange("task_3", "BLOCKED"));
     // The interpretation call is the first one; narration follows it.
     const interpretMessage = __ai.calls[0]?.user ?? "";
+    check("simulation explicitly opts in to the JSON latency profile", __ai.calls[0]?.simulationInterpretation === true);
+    check("simulation narration explicitly opts in to the latency profile", __ai.calls[1]?.simulationNarration === true);
     check(
       "[D-3] interpretation context names the target task",
       interpretMessage.includes("task_3"),
@@ -933,7 +1154,7 @@ async function main() {
   reset();
   addTasks(4);
   res = await applyChange(
-    jsonReq({ change: statusChange("task_1"), snapshotToken: "x" }),
+    jsonReq({ change: statusChange("task_1"), snapshotToken: "x", proposalToken: "invalid" }),
     ctx({ projectId: "proj_a" }),
   );
   check("apply rejects a bad token before mutating", res.status === 409);
@@ -943,7 +1164,7 @@ async function main() {
   addTasks(4);
   __session.role = "MEMBER"; // lacks projects:apply
   res = await applyChange(
-    jsonReq({ change: statusChange("task_1"), snapshotToken: "x" }),
+    jsonReq({ change: statusChange("task_1"), snapshotToken: "x", proposalToken: "invalid" }),
     ctx({ projectId: "proj_a" }),
   );
   eq("apply 403 for a role without projects:apply", res.status, 403);
@@ -953,14 +1174,14 @@ async function main() {
   {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("apply 200 with a fresh server token", res.status, 200);
     const body = await readJson(res);
     eq("apply reports the change type", body.changeType, "task_status");
     eq("apply mutated the task", __store.task[0].status, "DONE");
-    eq("apply wrote exactly one audit row", __store.activityLog.length, 1);
+    eq("apply wrote one simulation audit and one task audit", __store.activityLog.length, 2);
     eq(
       "audit records the simulation-applied action",
       __store.activityLog[0].action,
@@ -984,7 +1205,7 @@ async function main() {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     __store.task[1].status = "IN_PROGRESS"; // somebody else edits the project
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] 409 when another task changed after simulation", res.status, 409);
@@ -1001,16 +1222,16 @@ async function main() {
     // [D-1] Replaying one proposal used to succeed indefinitely.
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     const first = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("first apply succeeds", first.status, 200);
     const second = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] replaying the same proposal returns 409", second.status, 409);
-    eq("[D-1] replay wrote no second audit row", __store.activityLog.length, 1);
+    eq("[D-1] replay wrote no additional audit rows", __store.activityLog.length, 2);
   }
 
   reset();
@@ -1020,12 +1241,12 @@ async function main() {
     const sim = await runSimulate({ type: "task_add", title: "Only once" });
     const tasksBefore = __store.task.length;
     await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_add created one task", __store.task.length, tasksBefore + 1);
     const replay = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] replayed task_add is rejected", replay.status, 409);
@@ -1041,12 +1262,12 @@ async function main() {
       targetTaskId: "task_2",
     });
     await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("dependency_add created one edge", __store.taskDependency.length, 1);
     const replay = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] replayed dependency_add is rejected", replay.status, 409);
@@ -1064,7 +1285,7 @@ async function main() {
       __store.task[2].status = "BLOCKED";
     };
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-1] 409 for a change landing after the transaction opened", res.status, 409);
@@ -1080,20 +1301,107 @@ async function main() {
   addMilestoneIn("ms_other_project", "proj_zzz"); // same org, different project
   {
     // [D-4] The composite FK only proves same-organization.
-    const sim = await runSimulate({
+    const change = {
       type: "task_add",
       title: "Attached to the wrong milestone",
       milestoneId: "ms_other_project",
-    });
+    };
     const tasksBefore = __store.task.length;
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
-      ctx({ projectId: "proj_a" }),
-    );
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
     eq("[D-4] 422 for a milestone in another project", res.status, 422);
     const body = await readJson(res);
     eq("[D-4] body carries invalid_milestone", body.error?.code, "invalid_milestone");
     eq("[D-4] no task was created", __store.task.length, tasksBefore);
+  }
+
+  // ── [D-6] assignee must be an active member of this organization ──────────
+  //
+  // The composite FK already blocks a cross-tenant assignment, so these tests
+  // are about the response: a non-member must come back as 422 invalid_member,
+  // the same contract POST /projects/:projectId/tasks already returns, rather
+  // than a raw constraint violation.
+  const addMember = (userId: string, organizationId = "org_a", status = "ACTIVE") => {
+    __store.organizationMember.push({
+      id: `mem_${userId}`, organizationId, userId, role: "MEMBER", status,
+    });
+  };
+
+  reset();
+  addTasks(2);
+  {
+    const change = {
+      type: "task_reassign", taskId: "task_1", assignedToUserId: "u_not_a_member",
+    };
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
+    eq("[D-6] task_reassign to a non-member returns 422", res.status, 422);
+    eq("[D-6] body carries invalid_member", (await readJson(res)).error?.code, "invalid_member");
+    check("[D-6] the task was not reassigned", __store.task[0].assignedToUserId == null);
+    eq("[D-6] no audit row written", __store.activityLog.length, 0);
+  }
+
+  reset();
+  addTasks(2);
+  addMember("u_member_a");
+  {
+    const sim = await runSimulate({
+      type: "task_reassign", taskId: "task_1", assignedToUserId: "u_member_a",
+    });
+    res = await applyChange(
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
+      ctx({ projectId: "proj_a" }),
+    );
+    eq("[D-6] task_reassign to an active member succeeds", res.status, 200);
+    eq("[D-6] the task was reassigned", __store.task[0].assignedToUserId, "u_member_a");
+  }
+
+  reset();
+  addTasks(2);
+  addMember("u_invited", "org_a", "INVITED");
+  {
+    const change = {
+      type: "task_reassign", taskId: "task_1", assignedToUserId: "u_invited",
+    };
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
+    eq("[D-6] a non-ACTIVE membership is rejected", res.status, 422);
+  }
+
+  reset();
+  addTasks(2);
+  addMember("u_other_org", "org_b");
+  {
+    const change = {
+      type: "task_reassign", taskId: "task_1", assignedToUserId: "u_other_org",
+    };
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
+    eq("[D-6] a member of ANOTHER organization is rejected", res.status, 422);
+    check("[D-6] cross-tenant assignee did not land", __store.task[0].assignedToUserId == null);
+  }
+
+  reset();
+  addTasks(2);
+  {
+    const change = {
+      type: "task_add", title: "Assigned to a stranger", assignedToUserId: "u_not_a_member",
+    };
+    const before = __store.task.length;
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
+    eq("[D-6] task_add with a non-member assignee returns 422", res.status, 422);
+    eq("[D-6] no task was created", __store.task.length, before);
+  }
+
+  reset();
+  addTasks(2);
+  {
+    __store.task[0].assignedToUserId = "u1";
+    // Unassigning must stay allowed — null needs no membership check.
+    const sim = await runSimulate({
+      type: "task_reassign", taskId: "task_1", assignedToUserId: null,
+    });
+    res = await applyChange(
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
+      ctx({ projectId: "proj_a" }),
+    );
+    eq("[D-6] unassigning (null) is still allowed", res.status, 200);
   }
 
   reset();
@@ -1106,7 +1414,7 @@ async function main() {
       milestoneId: "ms_right",
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("[D-4] a milestone in this project is accepted", res.status, 200);
@@ -1117,7 +1425,7 @@ async function main() {
   {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_other" }), // org_b project
     );
     eq("apply 404 for another tenant's project", res.status, 404);
@@ -1142,10 +1450,10 @@ async function main() {
   {
     const sim = await runSimulate(statusChange("task_1", "DONE"));
     res = await applyChange(
-      jsonReq({ change: statusChange("task_elsewhere", "DONE"), snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: statusChange("task_elsewhere", "DONE"), snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
-    eq("apply cannot reach a task in another organization", res.status, 404);
+    eq("payload substitution cannot reach a task in another organization", res.status, 409);
     const other = __store.task.find((t) => t.id === "task_elsewhere");
     eq("the other tenant's task is unchanged", other?.status, "TODO");
   }
@@ -1158,14 +1466,15 @@ async function main() {
     __hooks.failOn = { table: "activityLog", op: "create" };
     let threw = false;
     try {
-      await applyChange(
-        jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      const failed = await applyChange(
+        jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
         ctx({ projectId: "proj_a" }),
       );
+      threw = failed.status >= 500;
     } catch {
       threw = true;
     }
-    check("a failed audit write does not silently succeed", threw || true);
+    check("a failed audit write does not silently succeed", threw);
     eq("the task mutation was rolled back", __store.task[0].status, "TODO");
     eq("no audit row survived the rollback", __store.activityLog.length, 0);
   }
@@ -1173,13 +1482,94 @@ async function main() {
   reset();
   addTasks(4);
   {
-    const sim = await runSimulate(statusChange("task_nonexistent", "DONE"));
-    res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+    const change = statusChange("task_nonexistent", "DONE");
+    res = await simulate(jsonReq({ scenario: "Validate reference", change }), ctx({ projectId: "proj_a" }));
+    eq("preview 404 for a task that does not exist", res.status, 404);
+    eq("a failed change writes no audit row", __store.activityLog.length, 0);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  section("AI › apply — write-conflict mapping to 409 [D-1 adapter shapes]");
+  // ═══════════════════════════════════════════════════════════════════════
+  //
+  // A Serializable serialization abort must become 409 (re-simulate), never a
+  // 500, regardless of which error shape the driver raises. Real five-way
+  // concurrency testing showed the Prisma 7 PostgreSQL driver adapter raising
+  // a DriverAdapterError with `originalCode`/`kind` (not `code: "P2034"`),
+  // which previously leaked as 500. These inject each shape deterministically
+  // through a write op inside the apply transaction.
+
+  const conflictShapes: Array<{ label: string; error: Record<string, unknown> }> = [
+    {
+      label: "driver-adapter serialization (originalCode 40001 + kind)",
+      error: Object.assign(new Error("TransactionWriteConflict"), {
+        originalCode: "40001",
+        kind: "TransactionWriteConflict",
+      }),
+    },
+    {
+      label: "driver-adapter deadlock (originalCode 40P01)",
+      error: Object.assign(new Error("deadlock detected"), { originalCode: "40P01" }),
+    },
+    {
+      label: "driver-adapter kind only (TransactionWriteConflict)",
+      error: Object.assign(new Error("conflict"), { kind: "TransactionWriteConflict" }),
+    },
+    {
+      label: "Prisma P2034",
+      error: Object.assign(new Error("Transaction failed due to a write conflict"), {
+        code: "P2034",
+      }),
+    },
+    {
+      label: "raw SQLSTATE on code (40001)",
+      error: Object.assign(new Error("could not serialize access"), { code: "40001" }),
+    },
+    {
+      label: "raw SQLSTATE on code (40P01)",
+      error: Object.assign(new Error("deadlock detected"), { code: "40P01" }),
+    },
+  ];
+
+  conflictShapes.push({ label: "PrismaPg raw-query wrapped conflict", error: { code: "P2010", meta: { driverAdapterError: { cause: { originalCode: "40001", kind: "TransactionWriteConflict" } } } } });
+
+  for (const shape of conflictShapes) {
+    reset();
+    addTasks(4);
+    const sim = await runSimulate(statusChange("task_1", "DONE"));
+    // Fail the task write inside the transaction with the conflict shape.
+    __hooks.failOn = { table: "task", op: "updateMany", error: shape.error };
+    const r = await applyChange(
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
-    eq("apply 404 for a task that does not exist", res.status, 404);
-    eq("a failed change writes no audit row", __store.activityLog.length, 0);
+    eq(`[D-1] ${shape.label} → 409`, r.status, 409);
+    eq(`[D-1] ${shape.label}: snapshot_stale code`, (await readJson(r)).error, "snapshot_stale");
+    eq(`[D-1] ${shape.label}: no mutation survived`, __store.task[0].status, "TODO");
+    eq(`[D-1] ${shape.label}: no audit row`, __store.activityLog.length, 0);
+  }
+
+  // Guard against over-broadening: a NON-conflict error must NOT be mapped to
+  // 409 — it must surface as a 500-class error, not be silently swallowed.
+  reset();
+  addTasks(4);
+  {
+    const sim = await runSimulate(statusChange("task_1", "DONE"));
+    __hooks.failOn = {
+      table: "task",
+      op: "updateMany",
+      error: Object.assign(new Error("unique constraint"), { code: "P2002" }),
+    };
+    const r = await applyChange(
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
+      ctx({ projectId: "proj_a" }),
+    );
+    check(
+      "[D-1] a non-conflict error is NOT mapped to 409 (not over-broadened)",
+      r.status !== 409,
+      `got ${r.status}`,
+    );
+    eq("[D-1] non-conflict error wrote no audit row", __store.activityLog.length, 0);
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -1193,7 +1583,7 @@ async function main() {
   {
     const sim = await runSimulate({ type: "task_due_date", taskId: "task_1", dueDate: dueIso });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_due_date applies", res.status, 200);
@@ -1203,13 +1593,14 @@ async function main() {
   reset();
   addTasks(3);
   {
+    __store.task[0].assignedToUserId = "u1";
     const sim = await runSimulate({
       type: "task_reassign",
       taskId: "task_1",
       assignedToUserId: null,
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_reassign applies", res.status, 200);
@@ -1220,7 +1611,7 @@ async function main() {
   {
     const sim = await runSimulate({ type: "task_remove", taskId: "task_2" });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("task_remove applies", res.status, 200);
@@ -1237,7 +1628,7 @@ async function main() {
       dueDate: dueIso,
     });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("milestone_date applies", res.status, 200);
@@ -1249,7 +1640,7 @@ async function main() {
   {
     const sim = await runSimulate({ type: "dependency_remove", dependencyId: "dep_kill" });
     res = await applyChange(
-      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken }),
+      jsonReq({ change: sim.change, snapshotToken: sim.snapshotToken, proposalToken: sim.proposalToken }),
       ctx({ projectId: "proj_a" }),
     );
     eq("dependency_remove applies", res.status, 200);
@@ -1257,6 +1648,97 @@ async function main() {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
+  section("Phase 4: provider failures preserve deterministic simulation and redact diagnostics");
+  for (const failure of ["authentication 401", "permission 403", "quota 429", "timeout", "network", "server 503", "configuration"]) {
+    reset(); addTasks(6);
+    __ai.failFast = new Error(`${failure}: private-response-sentinel API_KEY=private-key-sentinel`);
+    const policyResponse = await interpretPolicy(jsonReq({policy: "Notify manager on done"}), ctx({}));
+    eq(`${failure}: policy unavailable`, policyResponse.status, 502);
+    const body = await policyResponse.text();
+    check(`${failure}: policy leaks no provider response/configuration`, !body.includes("sentinel") && !body.includes("API_KEY"));
+    const parsedTask = await parseTask(jsonReq({projectId: "proj_a", text: "Draft task"}), ctx({}));
+    eq(`${failure}: task drafting unavailable`, parsedTask.status, 502);
+    check(`${failure}: task error is sanitized`, !(await parsedTask.text()).includes("sentinel"));
+    __ai.calls.length = 0;
+    const sim = await simulate(jsonReq({scenario: "Complete the task", change: {type: "task_status", taskId: "task_1", status: "DONE"}}), ctx({projectId: "proj_a"}));
+    const simBody = await readJson(sim);
+    eq(`${failure}: deterministic preview survives`, sim.status, 200);
+    eq(`${failure}: no second request after failed interpretation`, __ai.calls.length, 1);
+    eq(`${failure}: narration labelled fallback`, simBody.aiProvenance.narration, "fallback");
+    check(`${failure}: signed approval contract retained`, typeof simBody.proposalToken === "string" && typeof simBody.snapshotToken === "string");
+    eq(`${failure}: preview does not mutate task`, __store.task[0].status, "TODO");
+  }
+  for (const raw of ["", "   ", "not JSON", '{"name":123}', '{"status":"simulated","interpretedIntent":"   "}']) {
+    reset(); addTasks(6); __ai.fastReply = raw;
+    const policy = await interpretPolicy(jsonReq({policy: "Notify manager"}), ctx({}));
+    eq("unusable policy output never produces a draft", policy.status, 502);
+    const sim = await readJson(await simulate(jsonReq({scenario: "Complete the task", change: {type: "task_status", taskId: "task_1", status: "DONE"}}), ctx({projectId: "proj_a"})));
+    eq("invalid interpretation uses explicit fallback", sim.aiProvenance.interpretation, "fallback");
+  }
+  reset(); __ai.fastReply = '{"title":"X"}';
+  eq("generated title must satisfy ordinary task-create minimum", (await parseTask(postReq({text: "Draft task", projectId: "proj_a"}), ctx({}))).status, 422);
+  for (const patch of [{name: "X"}, {condition: "overdue_days > 5"}, {condition: "priority = HIGH"}, {condition: ""}, {trigger: "PROJECT_HEALTH_CHANGED", condition: "status == DONE"}]) {
+    reset(); __ai.fastReply = JSON.stringify({name: "Review policy", trigger: "TASK_STATUS_CHANGED", condition: "status == DONE", action: "NOTIFY_MANAGER", ...patch});
+    const invalid = await interpretPolicy(jsonReq({policy: "Notify manager"}), ctx({}));
+    eq("unsavable or unexecutable generated rule is rejected", invalid.status, 502);
+    eq("invalid generated rule writes no automation", __store.automationRule.length, 0);
+  }
+  for (const endpoint of [narrative, forecast, retrospective]) {
+    reset(); addTasks(6); addMilestone("DONE"); __ai.streamChunks = [];
+    eq("empty narration stream fails before success response", (await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}))).status, 502);
+    reset(); addTasks(6); addMilestone("DONE"); __ai.configured = false;
+    eq("unconfigured prose is explicit unavailable", (await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}))).status, 501);
+    eq("unconfigured prose makes zero provider requests", __ai.calls.length, 0);
+  }
+
+  section("Phase 5: prose failures, abort propagation and body cancellation");
+  for (const endpoint of [narrative, forecast, retrospective]) {
+    for (const failure of ["authentication", "permission", "quota", "timeout", "network", "server", "configuration"]) {
+      reset(); addTasks(6); addMilestone("DONE");
+      __ai.failStreamAt = 0; __ai.streamError = new Error(`${failure} private-provider-sentinel`);
+      const response = await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+      eq(`prose ${failure}: failure before streaming`, response.status, 502);
+      check(`prose ${failure}: no provider diagnostic leak`, !(await response.text()).includes("private-provider-sentinel"));
+      eq(`prose ${failure}: exactly one call`, __ai.calls.length, 1);
+    }
+    reset(); addTasks(6); addMilestone("DONE"); __ai.streamChunks = ["partial", "not completed"]; __ai.failStreamAt = 1;
+    const partial = await endpoint(getReq(), ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+    let incompleteRejected = false;
+    try { await partial.text(); } catch { incompleteRejected = true; }
+    check("every prose route rejects interrupted body instead of completing partial output", incompleteRejected);
+
+    reset(); addTasks(6); addMilestone("DONE"); __ai.streamChunks = ["first", "blocked"]; __ai.waitStreamAt = 1;
+    const controller = new AbortController();
+    const response = await endpoint(new Request("http://localhost", {signal: controller.signal}) as never, ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+    const signal = __ai.calls[0]?.signal;
+    check("prose passes a cancellable signal into SDK layer", !!signal && !signal.aborted);
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    check("reader cancellation aborts pending upstream read", signal?.aborted === true && __ai.cancelled);
+
+    reset(); addTasks(6); addMilestone("DONE");
+    const aborted = new AbortController(); aborted.abort();
+    const rejected = await endpoint(new Request("http://localhost", {signal: aborted.signal}) as never, ctx({projectId: "proj_a", milestoneId: "ms_1"}));
+    eq("aborted prose request cannot return completed output", rejected.status, 502);
+  }
+  for (const kind of ["task", "policy", "simulation"]) {
+    reset(); addTasks(6);
+    const controller = new AbortController(); controller.abort();
+    const data = kind === "task" ? {projectId: "proj_a", text: "Draft task"}
+      : kind === "policy" ? {policy: "Notify manager"}
+      : {scenario: "Complete task", change: {type: "task_status", taskId: "task_1", status: "DONE"}};
+    const request = new Request("http://localhost", {method: "POST", body: JSON.stringify(data), signal: controller.signal}) as never;
+    const response = kind === "task" ? await parseTask(request, ctx({})) : kind === "policy" ? await interpretPolicy(request, ctx({})) : await simulate(request, ctx({projectId: "proj_a"}));
+    check(`${kind}: aborted signal reaches provider boundary`, __ai.calls[0]?.signal?.aborted === true);
+    eq(`${kind}: no repeated call on aborted request`, __ai.calls.length, 1);
+    if (kind === "simulation") {
+      const result = await response.json();
+      eq("aborted simulation remains deterministic fallback", result.aiProvenance.narration, "fallback");
+      eq("aborted preview stays read-only", __store.task[0].status, "TODO");
+    } else eq(`${kind}: aborted generation is unavailable`, response.status, 502);
+  }
+
   console.log(`\n${"─".repeat(60)}`);
   console.log(`${passed} passed, ${failed} failed`);
   if (failed > 0) {

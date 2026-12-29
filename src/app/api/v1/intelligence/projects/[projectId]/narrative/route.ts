@@ -14,8 +14,8 @@ import { loadProjectIntelligenceSnapshot } from "@/lib/intelligence/project-snap
  * forbids inventing any other. If this endpoint is unavailable the deterministic
  * page is unchanged — the brief is additive, never a replacement.
  *
- * What is sent to Anthropic
- * -------------------------
+ * What is sent to the model provider
+ * ----------------------------------
  * A structured context object of computed metrics, plus the project name and at
  * most **two** task titles: the top bottleneck and the worst-slipping task. No
  * descriptions, comments, assignees, ids, dates, or any other task row.
@@ -46,8 +46,8 @@ export const GET = withTenantGuard<{ projectId: string }>(
     const now = new Date();
 
     // 501 rather than 500: the server understood the request and the feature is
-    // simply not enabled here. The UI keys off this exact status to hide the
-    // section entirely, so AI stays optional.
+    // simply not enabled here. The UI shows the unconfigured state without
+    // blocking the independent deterministic analysis.
     if (!isAiConfigured()) {
       return json({ error: "AI not configured" }, 501);
     }
@@ -109,9 +109,12 @@ export const GET = withTenantGuard<{ projectId: string }>(
       confidenceLevel: health.confidence.level,
     };
 
+    const upstreamAbort = new AbortController();
+    const upstreamSignal = AbortSignal.any([_request.signal, upstreamAbort.signal]);
     const iterator = streamQuality(
       NARRATIVE_HEALTH_SYSTEM,
       JSON.stringify(modelContext),
+      { signal: upstreamSignal },
     )[Symbol.asyncIterator]();
 
     // Pull the first chunk eagerly so an immediate provider failure surfaces as
@@ -119,6 +122,7 @@ export const GET = withTenantGuard<{ projectId: string }>(
     let first: IteratorResult<string>;
     try {
       first = await iterator.next();
+      if (first.done) throw new Error("Empty AI output");
     } catch (error) {
       // `streamQuality` has already normalized this to a clean Error whose
       // message is safe to log but is still developer-facing, so it is logged
@@ -150,20 +154,15 @@ export const GET = withTenantGuard<{ projectId: string }>(
 
           controller.close();
         } catch (error) {
-          // Mid-stream failure. The client already has a 200 and some prose, so
-          // the honest options are "abort the body" or "stop cleanly and keep
-          // what arrived". Closing cleanly is chosen: the reader keeps a partial
-          // brief rather than throwing away text that is still accurate, and the
-          // brief is advisory content sitting above an unaffected deterministic
-          // page.
+          // Abort the body so a partial completion cannot appear successful.
           console.error("[narrative] stream ended early", error);
-          controller.close();
+          controller.error(new Error("AI response incomplete"));
         }
       },
       async cancel() {
-        // The reader went away — browser tab closed, component unmounted, user
-        // navigated. Returning through the generator closes the upstream request
-        // so a cancelled brief stops billing rather than running to completion.
+        // Abort in-flight SDK reads before returning its iterator. Remote
+        // provider billing/cancellation remains outside this local guarantee.
+        upstreamAbort.abort();
         await iterator.return?.();
       },
     });

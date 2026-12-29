@@ -79,7 +79,7 @@ export async function POST(request: NextRequest) {
     const now = new Date();
     const nextEpoch = user.sessionEpoch + 1;
 
-    await prisma.user.update({
+    const changed = await prisma.user.updateMany({
       data: {
         // Rotating the password also clears any lockout: the credential that was
         // being guessed no longer exists, so continuing to punish the owner of
@@ -89,10 +89,16 @@ export async function POST(request: NextRequest) {
         lockedUntil: null,
         passwordChangedAt: now,
         passwordHash: await hashPassword(input.newPassword),
-        sessionEpoch: nextEpoch,
+        sessionEpoch: { increment: 1 },
       },
-      where: { id: user.id },
+      // Compare-and-set ties the write to the credential actually verified.
+      // Only one concurrent request using the old credential can succeed.
+      where: { id: user.id, sessionEpoch: user.sessionEpoch, passwordHash: user.passwordHash },
     });
+
+    if (changed.count !== 1) {
+      throw new ApiError(409, "password_changed", "Your password changed during this request. Sign in again before retrying.");
+    }
 
     // Re-issue this session under the new epoch so the current device is not
     // logged out by the revocation it just triggered.

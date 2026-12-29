@@ -1,0 +1,54 @@
+import { test, expect } from "@playwright/test";
+
+import { apiFetch, storageStatePath } from "./fixtures";
+
+/**
+ * Flow 4 — Stale/replay: the same reviewed proposal cannot be applied twice,
+ * and a token that no longer matches live state is rejected with 409.
+ *
+ * Drives actual routes through authenticated fetch. No AI key is needed for
+ * deterministic preview; callers must use an isolated disposable server/DB.
+ */
+test.use({ storageState: storageStatePath("ADMIN") });
+
+test("a reviewed proposal is single-use: second apply of the same token is rejected", async ({
+  page,
+}) => {
+  await page.goto("/automations");
+  const createdProject = await apiFetch(page, "POST", "/api/v1/projects", {name: `Replay fixture ${Date.now()}`});
+  expect(createdProject.status).toBe(201);
+  const projectId = (createdProject.json as {project: {id: string}}).project.id;
+  const createdTask = await apiFetch(page, "POST", `/api/v1/projects/${projectId}/tasks`, {title: "Replay fixture task", status: "TODO", priority: "MEDIUM"});
+  expect(createdTask.status).toBe(201);
+  const taskId = (createdTask.json as {task: {id: string}}).task.id;
+
+  const dueDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const change = { type: "task_due_date", taskId, dueDate };
+
+  const sim = await apiFetch(page, "POST", `/api/v1/intelligence/projects/${projectId}/simulate`, {
+    scenario: "push this task's due date out a month",
+    change,
+  });
+  expect(sim.status).toBe(200);
+  const body = sim.json as { status: string; change: unknown; snapshotToken: string; proposalToken: string };
+  expect(body.status).toBe("simulated");
+  const token = body.snapshotToken;
+  expect(token).toMatch(/^[0-9a-f]{64}$/);
+
+  // First apply succeeds.
+  const first = await apiFetch(page, "POST", `/api/v1/intelligence/projects/${projectId}/apply`, {
+    change: body.change,
+    snapshotToken: token,
+    proposalToken: body.proposalToken,
+  });
+  expect(first.status, JSON.stringify(first.json)).toBe(200);
+
+  // Replay is rejected by durable consumption, even if state later returns.
+  const replay = await apiFetch(page, "POST", `/api/v1/intelligence/projects/${projectId}/apply`, {
+    change: body.change,
+    snapshotToken: token,
+    proposalToken: body.proposalToken,
+  });
+  expect(replay.status).toBe(409);
+  expect((replay.json as { error?: { code: string } })?.error?.code).toBe("proposal_consumed");
+});

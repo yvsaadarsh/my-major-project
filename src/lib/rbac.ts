@@ -84,6 +84,7 @@ const rolePermissions: Record<MembershipRole, Permission[]> = {
 };
 
 export function hasPermission(role: MembershipRole, permission: Permission) {
+  if (role !== MembershipRole.ADMIN && role !== MembershipRole.MANAGER && role !== MembershipRole.MEMBER) return false;
   return rolePermissions[role].includes(permission);
 }
 

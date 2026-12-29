@@ -1,13 +1,13 @@
 import { NextRequest } from "next/server";
 
-import { ApiError, json, parseJson } from "@/lib/api/http";
+import { json, parseJson } from "@/lib/api/http";
 import { withTenantGuard } from "@/lib/api/tenant-guard";
 import type { RouteContext } from "@/lib/api/tenant-guard";
 import { prisma } from "@/lib/db";
 import { Permission } from "@/lib/rbac";
 import { requireProjectForTenant } from "@/lib/tenant/queries";
 import { dependencyCreateSchema } from "@/lib/validators";
-import { wouldCreateCycle } from "@/lib/domain/dependency-risk";
+import { lockDependencyGraph, validateDependencyAddition } from "@/lib/dependencies/validation";
 
 type Params = {
   projectId: string;
@@ -98,65 +98,9 @@ export const POST = withTenantGuard<Params>(
 
     await requireProjectForTenant(tenant.tenantId, projectId);
 
-    // Both tasks must be in the tenant; they no longer need to share a project.
-    // Fetched rather than counted so the error can say which project each task
-    // is actually in, and so at least one can be confirmed to be in the project
-    // being edited.
-    const endpoints = await prisma.task.findMany({
-      where: {
-        id: { in: [input.sourceTaskId, input.targetTaskId] },
-        organizationId: tenant.tenantId,
-      },
-      select: { id: true, projectId: true, title: true },
-    });
-
-    if (endpoints.length !== 2) {
-      throw new ApiError(
-        422,
-        "invalid_dependency_tasks",
-        "Both tasks must exist in this organization.",
-      );
-    }
-
-    // Anchor the edge to the project being edited. Without this, this endpoint
-    // would let a caller create a dependency between two tasks in two *other*
-    // projects while nominally posting to this one — surprising, and it would
-    // make the audit trail misleading about where the change originated.
-    if (!endpoints.some((task) => task.projectId === projectId)) {
-      throw new ApiError(
-        422,
-        "dependency_outside_project",
-        "At least one of the two tasks must belong to the project you are editing.",
-      );
-    }
-
-    // `BLOCKS` reads source → target; `DEPENDS_ON` is the same relation stated
-    // from the other end. Normalize before the cycle check so both forms are
-    // tested against the same direction.
-    const blockerTaskId = input.type === "DEPENDS_ON" ? input.targetTaskId : input.sourceTaskId;
-    const blockedTaskId = input.type === "DEPENDS_ON" ? input.sourceTaskId : input.targetTaskId;
-
-    // RELATED_TO carries no ordering, so it cannot create a deadlock and is not
-    // cycle-checked. The previous implementation checked it, which meant merely
-    // marking two tasks as related could be rejected as circular.
-    if (input.type !== "RELATED_TO") {
-      // Tenant-wide, not project-scoped: a chain can leave this project and come
-      // back, so a project-scoped check would miss the loop entirely.
-      const allDependencies = await prisma.taskDependency.findMany({
-        where: { organizationId: tenant.tenantId },
-        select: { id: true, sourceTaskId: true, targetTaskId: true, type: true },
-      });
-
-      if (wouldCreateCycle(blockerTaskId, blockedTaskId, allDependencies)) {
-        throw new ApiError(
-          409,
-          "circular_dependency",
-          "This dependency would create a circular dependency chain.",
-        );
-      }
-    }
-
     const dependency = await prisma.$transaction(async (tx) => {
+      await lockDependencyGraph(tx, tenant.tenantId);
+      await validateDependencyAddition(tx, tenant.tenantId, projectId, input);
       const created = await tx.taskDependency.create({
         data: {
           createdByUserId: tenant.user.id,

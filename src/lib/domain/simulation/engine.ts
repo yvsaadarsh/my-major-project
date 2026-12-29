@@ -32,6 +32,8 @@ import {
   type IntelTask,
   type IntelMilestone,
 } from "@/lib/domain/project-intelligence";
+import { recomputeMilestoneStatus } from "@/lib/domain/work-intelligence";
+import { planAutomation, type AutomationRuleLike } from "@/lib/domain/automation-engine";
 import { downstreamOf, buildBlockingGraph } from "@/lib/domain/dependency-risk";
 import type { ScopedDependency } from "@/lib/dependencies/scope";
 import type { SimulationChange } from "@/lib/validators";
@@ -92,7 +94,7 @@ function applyTaskStatus(
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return [];
   task.status = status;
-  task.completedAt = status === "DONE" ? now : null;
+  task.completedAt = status === "DONE" ? task.completedAt ?? now : null;
   return [taskId];
 }
 
@@ -142,17 +144,17 @@ function applyTaskRemove(
   dependencies: ScopedDependency[],
   taskId: string,
 ): string[] {
-  const idx = tasks.findIndex((t) => t.id === taskId);
-  if (idx === -1) return [];
-  tasks.splice(idx, 1);
-  // Remove all edges that reference this task (cascade in-memory).
-  for (let i = dependencies.length - 1; i >= 0; i--) {
-    const d = dependencies[i];
-    if (d.sourceTaskId === taskId || d.targetTaskId === taskId) {
-      dependencies.splice(i, 1);
+  const removed = new Set([taskId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const task of tasks as (IntelTask & { parentTaskId?: string | null })[]) {
+      if (task.parentTaskId && removed.has(task.parentTaskId) && !removed.has(task.id)) { removed.add(task.id); changed = true; }
     }
   }
-  return [taskId];
+  for (let i = tasks.length - 1; i >= 0; i--) if (removed.has(tasks[i].id)) tasks.splice(i, 1);
+  for (let i = dependencies.length - 1; i >= 0; i--) if (removed.has(dependencies[i].sourceTaskId) || removed.has(dependencies[i].targetTaskId)) dependencies.splice(i, 1);
+  return [...removed];
 }
 
 function applyMilestoneDate(
@@ -167,7 +169,7 @@ function applyMilestoneDate(
 }
 
 function applyDependencyAdd(
-  tasks: IntelTask[],
+  tasks: Array<Pick<IntelTask, "id"> & { projectId?: string }>,
   dependencies: ScopedDependency[],
   change: Extract<SimulationChange, { type: "dependency_add" }>,
   projectId: string,
@@ -175,16 +177,16 @@ function applyDependencyAdd(
   // Validate both endpoints exist in the task list.
   const source = tasks.find((t) => t.id === change.sourceTaskId);
   const target = tasks.find((t) => t.id === change.targetTaskId);
-  if (!source || !target) return [];
+  if (!source || !target) throw new Error("Validated dependency endpoints are required.");
 
   dependencies.push({
     id: "sim-dep-new",
     sourceTaskId: change.sourceTaskId,
     targetTaskId: change.targetTaskId,
     type: change.depType,
-    sourceProjectId: projectId,
-    targetProjectId: projectId,
-    crossProject: false,
+    sourceProjectId: (source as IntelTask & { projectId?: string }).projectId ?? projectId,
+    targetProjectId: (target as IntelTask & { projectId?: string }).projectId ?? projectId,
+    crossProject: ((source as IntelTask & { projectId?: string }).projectId ?? projectId) !== ((target as IntelTask & { projectId?: string }).projectId ?? projectId),
   });
   return [change.sourceTaskId, change.targetTaskId];
 }
@@ -284,7 +286,7 @@ function diffSignals(
  * to the AI narration layer.
  */
 export function runSimulation(
-  snapshot: ProjectIntelligenceSnapshot,
+  snapshot: ProjectIntelligenceSnapshot & { statusAutomations?: { rules: AutomationRuleLike[]; runs: { ruleId: string; dedupeKey: string }[] } },
   change: SimulationChange,
   now: Date,
 ): SimulationDiff {
@@ -296,6 +298,7 @@ export function runSimulation(
   const milestones = cloneMilestones(snapshot.milestones as unknown as IntelMilestone[]);
   const deps = cloneDependencies(snapshot.scopedDependencies);
   const projectId = snapshot.project.id;
+  const scheduleChanges = [...snapshot.scheduleChanges];
 
   let directlyChangedIds: string[] = [];
 
@@ -306,9 +309,12 @@ export function runSimulation(
     case "task_reassign":
       directlyChangedIds = applyTaskReassign(tasks, change.taskId, change.assignedToUserId);
       break;
-    case "task_due_date":
+    case "task_due_date": {
+      const before = tasks.find(t => t.id === change.taskId)?.dueDate ?? null;
+      scheduleChanges.push({ taskId: change.taskId, fromDueDate: before, toDueDate: change.dueDate ? new Date(change.dueDate) : null, changedAt: now });
       directlyChangedIds = applyTaskDueDate(tasks, change.taskId, change.dueDate);
       break;
+    }
     case "task_add":
       directlyChangedIds = applyTaskAdd(tasks, change, now);
       break;
@@ -319,11 +325,29 @@ export function runSimulation(
       applyMilestoneDate(milestones, change.milestoneId, change.dueDate);
       break;
     case "dependency_add":
-      directlyChangedIds = applyDependencyAdd(tasks, deps, change, projectId);
+      directlyChangedIds = applyDependencyAdd([...tasks, ...snapshot.externalTasks], deps, change, projectId);
       break;
     case "dependency_remove":
       directlyChangedIds = applyDependencyRemove(deps, change.dependencyId);
       break;
+  }
+
+  if (change.type === "task_status" && snapshot.statusAutomations) {
+    const task = tasks.find(t => t.id === change.taskId)!;
+    const original = snapshot.tasks.find(t => t.id === change.taskId)!;
+    for (const rule of snapshot.statusAutomations.rules) {
+      const plan = planAutomation(rule, { kind: "TASK_STATUS_CHANGED", fromStatus: original.status, toStatus: task.status,
+        task: { ...task, projectId, milestoneId: original.milestoneId } });
+      if (snapshot.statusAutomations.runs.some(r => r.ruleId === rule.id && r.dedupeKey === plan.dedupeKey)) continue;
+      for (const action of plan.actions) if (action.kind === "UPDATE_MILESTONE_PROGRESS") {
+        const milestone = milestones.find(m => m.id === action.milestoneId);
+        if (milestone) {
+          const related = tasks.filter(t => snapshot.tasks.find(s => s.id === t.id)?.milestoneId === milestone.id);
+          const completion = related.length ? Math.round(related.filter(t => t.status === "DONE").length / related.length * 100) : 0;
+          milestone.status = recomputeMilestoneStatus(milestone.status, completion, milestone.dueDate, now);
+        }
+      }
+    }
   }
 
   // Recompute health on modified state.
@@ -333,7 +357,7 @@ export function runSimulation(
     snapshot.project,
     tasks,
     milestones,
-    snapshot.scheduleChanges,
+    scheduleChanges.filter(c => tasks.some(t => t.id === c.taskId)),
     blockerIds,
     now,
   );
@@ -342,7 +366,7 @@ export function runSimulation(
   const healthDelta = modified.score - baseline.score;
   const severity = computeSeverity(healthDelta, baseline.band, modified.band);
   const verdict = computeVerdict(severity);
-  const affectedTaskCount = countAffectedTasks(directlyChangedIds, deps);
+  const affectedTaskCount = countAffectedTasks(directlyChangedIds, [...snapshot.scopedDependencies, ...deps]);
 
   return {
     baseline: { score: baseline.score, band: baseline.band },

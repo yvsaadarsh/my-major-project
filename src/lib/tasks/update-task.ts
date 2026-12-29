@@ -12,16 +12,15 @@
  *   2. authorize the *shape* of the change, not just the verb
  *   3. validate every referenced id belongs to this tenant and project
  *   4. write, read back, and log inside one transaction
- *   5. dispatch automations only after that transaction has committed
+ *   5. persist deterministic status automations in that same transaction
  *
- * Step 5 is outside the transaction on purpose: the executor is idempotent and
- * never throws, but an automation failure must not roll back a user's edit.
+ * Required task history and deterministic automation effects roll back together.
  */
 
 import { MembershipRole, Prisma } from "@/generated/prisma/client";
 import type { TenantRequestContext } from "@/lib/auth/context";
 import { ApiError } from "@/lib/api/http";
-import { runAutomationsForEvent } from "@/lib/automation/executor";
+import { runTaskStatusAutomationsInTransaction } from "@/lib/automation/executor";
 import { prisma } from "@/lib/db";
 import { wouldCreateSubtaskCycle } from "@/lib/domain/work-intelligence";
 import { assertPermission, Permission } from "@/lib/rbac";
@@ -173,114 +172,110 @@ async function assertReferencesResolve(
  * anything earlier is unrecoverable — the intelligence layer reports low
  * confidence rather than claiming the schedule was stable.
  */
-async function applyUpdate(
+export async function applyTaskUpdate(
+  tx: Prisma.TransactionClient,
   tenant: TenantRequestContext,
-  task: LoadedTask,
   taskId: string,
   input: TaskUpdateInput,
   requestedFields: string[],
+  effectiveAt?: Date,
 ) {
+  // Serialize ordinary concurrent edits too, so before/after history and
+  // automation events describe the committed predecessor, not a stale read.
+  await tx.$queryRaw`SELECT id FROM tasks WHERE id = ${taskId} AND organization_id = ${tenant.tenantId} FOR UPDATE`;
+  const task = await tx.task.findFirst({ where: { id: taskId, organizationId: tenant.tenantId } });
+  if (!task || (tenant.role === MembershipRole.MEMBER && task.assignedToUserId !== tenant.user.id)) {
+    throw new ApiError(409, "assignment_changed", "The task changed or is no longer assigned to you. Refresh and try again.");
+  }
+  const now = effectiveAt ?? new Date();
   const completedAtUpdate =
     input.status === undefined
       ? undefined
       : input.status === "DONE"
-        ? task.completedAt ?? new Date()
+        ? task.completedAt ?? now
         : null;
 
-  return prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-    await tx.task.updateMany({
-      where: {
-        id: taskId,
-        organizationId: tenant.tenantId,
-      },
-      data: {
-        assignedToUserId: input.assignedToUserId,
-        description: input.description,
-        dueDate:
-          input.dueDate === undefined
-            ? undefined
-            : input.dueDate
-              ? new Date(input.dueDate)
-              : null,
-        milestoneId: input.milestoneId,
-        parentTaskId: input.parentTaskId,
-        priority: input.priority,
-        rating: input.rating,
-        completedAt: completedAtUpdate,
-        status: input.status,
-        title: input.title,
-      },
-    });
-
-    const updated = await tx.task.findFirstOrThrow({
-      where: {
-        id: taskId,
-        organizationId: tenant.tenantId,
-      },
-      select: UPDATED_TASK_SELECT,
-    });
-
-    const dueDateChanged =
-      (task.dueDate?.getTime() ?? null) !== (updated.dueDate?.getTime() ?? null);
-
-    await tx.activityLog.create({
-      data: {
-        action:
-          input.status && input.status !== task.status
-            ? "task.status_changed"
-            : "task.updated",
-        actorUserId: tenant.user.id,
-        entityId: taskId,
-        entityType: "task",
-        metadata: {
-          changedFields: requestedFields.join(","),
-          fromStatus: task.status,
-          toStatus: updated.status,
-          ...(dueDateChanged
-            ? {
-                fromDueDate: task.dueDate?.toISOString() ?? null,
-                toDueDate: updated.dueDate?.toISOString() ?? null,
-              }
-            : {}),
-        },
-        organizationId: tenant.tenantId,
-      },
-    });
-
-    return updated;
+  const result = await tx.task.updateMany({
+    where: {
+      id: taskId,
+      organizationId: tenant.tenantId,
+      // PostgreSQL rechecks this predicate after a concurrent reassignment
+      // commits, so the earlier authorization read cannot grant stale access.
+      ...(tenant.role === MembershipRole.MEMBER
+        ? { assignedToUserId: tenant.user.id }
+        : {}),
+    },
+    data: {
+      assignedToUserId: input.assignedToUserId,
+      description: input.description,
+      dueDate:
+        input.dueDate === undefined
+          ? undefined
+          : input.dueDate
+            ? new Date(input.dueDate)
+            : null,
+      milestoneId: input.milestoneId,
+      parentTaskId: input.parentTaskId,
+      priority: input.priority,
+      rating: input.rating,
+      completedAt: completedAtUpdate,
+      status: input.status,
+      title: input.title,
+    },
   });
-}
 
-/**
- * Fire status-change automations for an already-committed update.
- *
- * Swallows everything: the executor is idempotent and does not throw by
- * design, but a bug in a rule must never surface as a failed task update the
- * user has already been told succeeded.
- */
-async function dispatchStatusAutomations(
-  tenant: TenantRequestContext,
-  task: LoadedTask,
-  updated: Awaited<ReturnType<typeof applyUpdate>>,
-): Promise<void> {
-  try {
-    await runAutomationsForEvent(prisma, tenant.tenantId, tenant.user.id, {
-      kind: "TASK_STATUS_CHANGED",
-      task: {
-        id: updated.id,
-        title: updated.title,
-        status: updated.status,
-        priority: updated.priority,
-        projectId: task.projectId,
-        milestoneId: updated.milestoneId,
-        dueDate: updated.dueDate,
-      },
-      fromStatus: task.status,
-      toStatus: updated.status,
-    });
-  } catch (error) {
-    console.error("Automation dispatch failed for task status change", error);
+  if (result.count !== 1) {
+    throw new ApiError(
+      409,
+      "assignment_changed",
+      "The task changed or is no longer assigned to you. Refresh and try again.",
+    );
   }
+
+  const updated = await tx.task.findFirstOrThrow({
+    where: {
+      id: taskId,
+      organizationId: tenant.tenantId,
+    },
+    select: UPDATED_TASK_SELECT,
+  });
+
+  const dueDateChanged =
+    (task.dueDate?.getTime() ?? null) !== (updated.dueDate?.getTime() ?? null);
+
+  await tx.activityLog.create({
+    data: {
+      createdAt: now,
+      action:
+        input.status && input.status !== task.status
+          ? "task.status_changed"
+          : "task.updated",
+      actorUserId: tenant.user.id,
+      entityId: taskId,
+      entityType: "task",
+      metadata: {
+        changedFields: requestedFields.join(","),
+        fromStatus: task.status,
+        toStatus: updated.status,
+        ...(dueDateChanged
+          ? {
+              fromDueDate: task.dueDate?.toISOString() ?? null,
+              toDueDate: updated.dueDate?.toISOString() ?? null,
+            }
+          : {}),
+      },
+      organizationId: tenant.tenantId,
+    },
+  });
+
+  if (input.status !== undefined && input.status !== task.status) {
+    await runTaskStatusAutomationsInTransaction(tx, tenant.tenantId, tenant.user.id, {
+      kind: "TASK_STATUS_CHANGED", fromStatus: task.status, toStatus: updated.status,
+      task: { id: updated.id, title: updated.title, status: updated.status, priority: updated.priority,
+        projectId: task.projectId, milestoneId: updated.milestoneId, dueDate: updated.dueDate },
+    }, now);
+  }
+  return updated;
 }
 
 /**
@@ -300,11 +295,7 @@ export async function updateTaskForTenant(
   assertMayApply(tenant, task, requestedFields);
   await assertReferencesResolve(tenant, task, taskId, input);
 
-  const updated = await applyUpdate(tenant, task, taskId, input, requestedFields);
-
-  if (input.status !== undefined && input.status !== task.status) {
-    await dispatchStatusAutomations(tenant, task, updated);
-  }
+  const updated = await prisma.$transaction(tx => applyTaskUpdate(tx, tenant, taskId, input, requestedFields));
 
   return updated;
 }

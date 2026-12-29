@@ -13,8 +13,8 @@
  *   only this project's tasks (its signals are ratios over the project's own
  *   population); risk additionally gets the external endpoints of cross-project
  *   edges, or it under-counts what a bottleneck blocks.
- * - The activity query is organization-wide and must be filtered to this
- *   project's task ids afterwards, because `activity_logs` has no `projectId`.
+ * - Activity is scoped to this project's task IDs before deriving schedule
+ *   history; unrelated tenant activity cannot displace its records.
  *
  * Each of those failures produces a smaller, believable number rather than an
  * error, which is exactly why they should not be reimplemented per caller.
@@ -23,7 +23,8 @@
  */
 
 import { prisma } from "@/lib/db";
-import { requireProjectForTenant } from "@/lib/tenant/queries";
+import type { Prisma } from "@/generated/prisma/client";
+import { ApiError } from "@/lib/api/http";
 import {
   DEPENDENCY_SCOPE_SELECT,
   dependenciesRelevantToProject,
@@ -37,15 +38,6 @@ import {
   type ScheduleChange,
 } from "@/lib/domain/project-intelligence";
 
-/**
- * Cap on activity rows read per project.
- *
- * Slippage is a trailing indicator, so the most recent changes are the ones that
- * matter. Callers surface `activityTruncated` rather than silently analysing a
- * partial window.
- */
-export const ACTIVITY_READ_CAP = 2000;
-
 export type ProjectIntelligenceSnapshot = Awaited<
   ReturnType<typeof loadProjectIntelligenceSnapshot>
 >;
@@ -54,13 +46,15 @@ export async function loadProjectIntelligenceSnapshot(
   organizationId: string,
   projectId: string,
   now: Date,
+  client: Prisma.TransactionClient = prisma,
 ) {
   // 404s for another tenant's project, so a guessed id is indistinguishable
   // from a nonexistent one.
-  const project = await requireProjectForTenant(organizationId, projectId);
+  const project = await client.project.findFirst({ where: { id: projectId, organizationId } });
+  if (!project) throw new ApiError(404, "project_not_found", "Project not found.");
 
-  const [tasks, milestones, dependencies, activity] = await Promise.all([
-    prisma.task.findMany({
+  const [tasks, milestones, dependencies] = await Promise.all([
+    client.task.findMany({
       where: { organizationId, projectId },
       select: {
         id: true,
@@ -71,10 +65,12 @@ export async function loadProjectIntelligenceSnapshot(
         completedAt: true,
         createdAt: true,
         assignedToUserId: true,
+        parentTaskId: true,
+        milestoneId: true,
       },
       orderBy: { createdAt: "asc" },
     }),
-    prisma.milestone.findMany({
+    client.milestone.findMany({
       where: { organizationId, projectId },
       select: { id: true, name: true, dueDate: true, status: true },
       orderBy: { dueDate: "asc" },
@@ -82,30 +78,19 @@ export async function loadProjectIntelligenceSnapshot(
     // Either endpoint inside this project. An edge from another project that
     // blocks work in here is this project's problem too, and dropping it would
     // make the bottleneck list quietly wrong.
-    prisma.taskDependency.findMany({
+    client.taskDependency.findMany({
       where: dependenciesRelevantToProject(organizationId, projectId),
       select: DEPENDENCY_SCOPE_SELECT,
     }),
-    // Due-date history for slippage. Scoped to this project's tasks via the id
-    // list rather than a join, because activity_logs is keyed by a generic
-    // (entityType, entityId) pair and has no projectId column of its own.
-    prisma.activityLog.findMany({
-      where: {
-        organizationId,
-        entityType: "task",
-        action: { in: ["task.updated", "task.status_changed"] },
-      },
-      select: {
-        entityType: true,
-        entityId: true,
-        action: true,
-        createdAt: true,
-        metadata: true,
-      },
-      orderBy: { createdAt: "asc" },
-      take: ACTIVITY_READ_CAP,
-    }),
   ]);
+  // Read the full project history: an arbitrary row cap makes preview/apply
+  // diverge when the new event displaces an old event. All derived
+  // schedule inputs (not arbitrary metadata) participate in proposal freshness.
+  const activity = await client.activityLog.findMany({
+    where: { organizationId, entityType: "task", entityId: { in: tasks.map(t => t.id) }, action: { in: ["task.updated", "task.status_changed"] } },
+    select: { entityType: true, entityId: true, action: true, createdAt: true, metadata: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
 
   const taskIds = new Set(tasks.map((task) => task.id));
   const openTaskIds = new Set(
@@ -141,7 +126,7 @@ export async function loadProjectIntelligenceSnapshot(
   const externalTasks =
     externalTaskIds.length === 0
       ? []
-      : await prisma.task.findMany({
+      : await client.task.findMany({
           // Still tenant-scoped: an id harvested from an edge is only usable if
           // it belongs to this organization.
           where: { id: { in: externalTaskIds }, organizationId },
@@ -165,7 +150,7 @@ export async function loadProjectIntelligenceSnapshot(
   );
 
   return {
-    activityTruncated: activity.length >= ACTIVITY_READ_CAP,
+    activityTruncated: false,
     blockerIds,
     externalTasks,
     health,

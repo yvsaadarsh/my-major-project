@@ -1,4 +1,4 @@
-import { MembershipStatus } from "@/generated/prisma/client";
+import { MembershipStatus, type Prisma } from "@/generated/prisma/client";
 import { ApiError } from "@/lib/api/http";
 import { prisma } from "@/lib/db";
 
@@ -67,8 +67,30 @@ export async function requireActiveMemberForTenant(tenantId: string, userId: str
   return membership;
 }
 
-export async function assertNotLastActiveAdmin(tenantId: string, memberId: string) {
-  const member = await prisma.organizationMember.findFirst({
+/** Serialize member mutations on a stable organization row, then revalidate
+ * the actor: a request may have authenticated before another admin demoted it.
+ * Call only inside the same transaction as the member check and mutation. */
+export async function lockMemberManagement(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  actorUserId: string,
+) {
+  await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${tenantId} FOR UPDATE`;
+  const actor = await tx.organizationMember.findFirst({
+    where: { organizationId: tenantId, userId: actorUserId, status: "ACTIVE", role: "ADMIN" },
+    select: { id: true },
+  });
+  if (!actor) {
+    throw new ApiError(409, "membership_changed", "Your administrator membership changed. Refresh and try again.");
+  }
+}
+
+export async function assertNotLastActiveAdmin(
+  tenantId: string,
+  memberId: string,
+  client: Prisma.TransactionClient = prisma,
+) {
+  const member = await client.organizationMember.findFirst({
     where: {
       id: memberId,
       organizationId: tenantId,
@@ -84,7 +106,7 @@ export async function assertNotLastActiveAdmin(tenantId: string, memberId: strin
     return member;
   }
 
-  const activeAdminCount = await prisma.organizationMember.count({
+  const activeAdminCount = await client.organizationMember.count({
     where: {
       organizationId: tenantId,
       role: "ADMIN",

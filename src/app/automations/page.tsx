@@ -1,7 +1,7 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
-import { Play, Plus, Sparkles, Trash2, Zap } from "lucide-react";
+import { FormEvent, useState } from "react";
+import { AlertTriangle, Play, Plus, Sparkles, Trash2, Zap } from "lucide-react";
 
 import { AppShell, RoleNotice } from "@/components/app-shell";
 import { PolicyDraftCard } from "@/components/automations/PolicyDraftCard";
@@ -18,6 +18,7 @@ import {
   type AutomationTrigger,
   type InterpretResult,
 } from "@/lib/ui/api-client";
+import { useApiQuery } from "@/lib/ui/use-api-query";
 import { errorMessage } from "@/lib/ui/error-message";
 import { can } from "@/lib/ui/permissions";
 import { useAuthSession } from "@/lib/ui/use-auth-session";
@@ -40,7 +41,10 @@ const emptyForm = {
   trigger: "TASK_STATUS_CHANGED" as AutomationTrigger,
   condition: "status == DONE",
   action: "UPDATE_MILESTONE_PROGRESS" as AutomationAction,
-  enabled: true,
+  // D-8: the manual form also starts as a disabled draft, so neither creation
+  // path produces a live rule without the author ticking the toggle below.
+  // The toggle itself is unchanged and still works in both directions.
+  enabled: false,
 };
 
 // ── Policy input max length matches backend policyInterpretRequestSchema ──
@@ -53,9 +57,7 @@ export default function AutomationsPage() {
   const canManage = can(role, "automations:manage");
 
   // ── Existing automation state ──────────────────────────────────────────
-  const [rules, setRules] = useState<AutomationRule[]>([]);
   const [form, setForm] = useState(emptyForm);
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [summary, setSummary] = useState<AutomationRunSummary | null>(null);
@@ -67,31 +69,16 @@ export default function AutomationsPage() {
   const [interpretError, setInterpretError] = useState<string | null>(null);
   const [draft, setDraft] = useState<InterpretResult | null>(null);
   const [draftSaving, setDraftSaving] = useState(false);
+  /** D-8: confirmation that a saved rule is inert until explicitly enabled. */
+  const [draftSavedNotice, setDraftSavedNotice] = useState<string | null>(null);
   const [draftSaveError, setDraftSaveError] = useState<string | null>(null);
 
   // ── Data loading ───────────────────────────────────────────────────────
 
-  async function loadRules() {
-    setError(null);
-    setLoading(true);
-    try {
-      const response = await apiRequest<{ automationRules: AutomationRule[] }>(
-        "/api/v1/automations",
-        { cache: "no-store" },
-      );
-      setRules(response.automationRules);
-    } catch (caught) {
-      setError(errorMessage(caught, "Unable to load automations."));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    if (organization) {
-      void loadRules();
-    }
-  }, [organization]);
+  const { data, loading, error: queryError, reload: loadRules } = useApiQuery<{ automationRules: AutomationRule[] }>(
+    organization ? "/api/v1/automations" : null, "Unable to load automations.", organization?.id,
+  );
+  const rules = data?.automationRules ?? [];
 
   // ── Manual rule creation ───────────────────────────────────────────────
 
@@ -189,6 +176,7 @@ export default function AutomationsPage() {
     setInterpretError(null);
     setDraft(null);
     setDraftSaveError(null);
+    setDraftSavedNotice(null);
     try {
       const result = await apiRequest<InterpretResult>("/api/v1/automations/interpret", {
         method: "POST",
@@ -203,9 +191,17 @@ export default function AutomationsPage() {
             "This policy cannot be mapped to a supported trigger, condition, or action. " +
               "Try rephrasing it, or use the manual form below.",
           );
+        } else if (caught.status === 501) {
+          // Matches the simulation workspace's handling: the feature is
+          // switched off for this deployment, not failing intermittently, so
+          // retrying will not help.
+          setInterpretError(
+            "AI policy interpretation is not configured for this deployment. " +
+              "Use the manual form below.",
+          );
         } else if (caught.status === 502) {
           setInterpretError(
-            "The AI service is temporarily unavailable. Please try again in a moment.",
+            "AI could not produce a valid rule draft. Try again later or use the manual form below.",
           );
         } else if (caught.status === 403) {
           setInterpretError("You don't have permission to interpret policies.");
@@ -239,7 +235,10 @@ export default function AutomationsPage() {
           trigger: draft.draft.trigger,
           condition: draft.draft.condition,
           action: draft.draft.action,
-          enabled: true,
+          // D-8: saved as a disabled draft. Approving the AI's interpretation
+          // means "this rule is correct", not "start running it now" — the
+          // user enables it from the rule list as a separate, audited step.
+          enabled: false,
           sourcePolicy: draft.sourcePolicy,
         },
       });
@@ -247,6 +246,11 @@ export default function AutomationsPage() {
       setPolicy("");
       setDraft(null);
       setDraftSaveError(null);
+      // D-8: the draft card is gone at this point, so say what happened —
+      // otherwise a successful save is indistinguishable from activation.
+      setDraftSavedNotice(
+        "Rule saved as a disabled draft. Enable it below when you're ready for it to run.",
+      );
       // Refresh rule list so the newly saved rule appears
       await loadRules();
     } catch (caught) {
@@ -293,9 +297,9 @@ export default function AutomationsPage() {
       title="Deterministic rules that keep work moving."
       description="Each rule runs a trigger → condition → action pipeline. Runs are idempotent: the same event never fires the same effect twice."
     >
-      {error && (
+      {(error || queryError) && (
         <div className="mb-4">
-          <InlineError message={error} />
+          <InlineError message={error || queryError!} />
         </div>
       )}
 
@@ -498,6 +502,19 @@ export default function AutomationsPage() {
                 {interpreting ? "Interpreting…" : "Interpret policy"}
               </button>
 
+              {/* D-8: post-save confirmation that the rule is inert for now. */}
+              {draftSavedNotice && (
+                <div className="mt-3 flex items-start gap-2.5 rounded-2xl border border-amber-300/20 bg-amber-300/[0.05] p-3">
+                  <AlertTriangle
+                    size={14}
+                    className="mt-0.5 shrink-0 text-amber-300"
+                  />
+                  <p className="text-xs leading-5 text-amber-100/90">
+                    {draftSavedNotice}
+                  </p>
+                </div>
+              )}
+
               {/* Draft preview — only shown after a successful interpretation */}
               {draft && (
                 <PolicyDraftCard
@@ -520,7 +537,7 @@ export default function AutomationsPage() {
             <p className="mt-1 text-sm text-slate-400">
               Conditions support <span className="font-mono text-slate-300">status</span> and{" "}
               <span className="font-mono text-slate-300">priority</span> (e.g.{" "}
-              <span className="font-mono text-slate-300">status == DONE</span>).
+              <span className="font-mono text-slate-300">status == DONE</span>). Project health changes run on any health-band transition without a task condition.
             </p>
 
             <form onSubmit={createRule} className="mt-5 space-y-4">
@@ -556,9 +573,18 @@ export default function AutomationsPage() {
                 </label>
                 <select
                   value={form.trigger}
-                  onChange={(event) =>
-                    setForm({ ...form, trigger: event.target.value as AutomationTrigger })
-                  }
+                  onChange={(event) => {
+                    const trigger = event.target.value as AutomationTrigger;
+                    setForm({
+                      ...form,
+                      trigger,
+                      condition: trigger === "PROJECT_HEALTH_CHANGED"
+                        ? ""
+                        : form.trigger === "PROJECT_HEALTH_CHANGED" ? emptyForm.condition : form.condition,
+                      action: trigger === "PROJECT_HEALTH_CHANGED" && form.action === "UPDATE_MILESTONE_PROGRESS"
+                        ? "NOTIFY_MANAGER" : form.action,
+                    });
+                  }}
                   disabled={!canManage}
                   className="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-white/[0.04] px-4 text-sm text-white outline-none transition-all focus:border-teal-300/60 disabled:cursor-not-allowed disabled:text-slate-600"
                 >
@@ -577,8 +603,8 @@ export default function AutomationsPage() {
                 <input
                   value={form.condition}
                   onChange={(event) => setForm({ ...form, condition: event.target.value })}
-                  disabled={!canManage}
-                  placeholder="status == DONE"
+                  disabled={!canManage || form.trigger === "PROJECT_HEALTH_CHANGED"}
+                  placeholder={form.trigger === "PROJECT_HEALTH_CHANGED" ? "On every health-band transition" : "status == DONE"}
                   className="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-white/[0.04] px-4 font-mono text-sm text-white outline-none transition-all placeholder:text-slate-600 focus:border-teal-300/60 disabled:cursor-not-allowed disabled:text-slate-600"
                 />
               </div>

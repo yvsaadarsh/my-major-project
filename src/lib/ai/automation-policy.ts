@@ -137,17 +137,18 @@ export type PolicyInterpretResult =
  */
 export async function interpretAutomationPolicy(
   policy: string,
+  options?: { signal?: AbortSignal },
 ): Promise<PolicyInterpretResult> {
   const userMessage = buildAutomationVocabulary(policy);
 
   let rawText: string;
 
   try {
-    rawText = await callFast(AUTOMATION_PARSE_SYSTEM, userMessage);
-  } catch (error) {
+    rawText = await callFast(AUTOMATION_PARSE_SYSTEM, userMessage, options);
+  } catch {
     return {
       status: "ai_error",
-      reason: error instanceof Error ? error.message : "AI call failed.",
+      reason: "AI interpretation is temporarily unavailable. You can still create a rule manually.",
     };
   }
 
@@ -168,7 +169,7 @@ export async function interpretAutomationPolicy(
   } catch {
     return {
       status: "ai_error",
-      reason: `AI returned non-JSON output. Raw: ${rawText.slice(0, 120)}`,
+      reason: "AI returned non-JSON output. Try rephrasing the policy.",
     };
   }
 
@@ -178,9 +179,7 @@ export async function interpretAutomationPolicy(
   if (!result.success) {
     return {
       status: "ai_error",
-      reason: `AI returned unexpected shape: ${result.error.issues
-        .map((i) => `${i.path.join(".")}: ${i.message}`)
-        .join("; ")}`,
+      reason: "AI returned invalid output. No rule was created. Rephrase the policy or create a rule manually.",
     };
   }
 

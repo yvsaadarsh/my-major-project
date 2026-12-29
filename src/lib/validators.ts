@@ -97,11 +97,31 @@ export const taskCommentCreateSchema = z.object({
   body: z.string().trim().min(1).max(5000),
 });
 
+/** Health transitions have no task status/priority context. Accept an empty
+ * condition only for that trigger; retain the existing minimum for task rules. */
+export function validAutomationCondition(trigger: string, condition: string): boolean {
+  const trimmed = condition.trim();
+  return trigger === "PROJECT_HEALTH_CHANGED" ? trimmed.length === 0 : trimmed.length >= 4;
+}
+
 export const automationRuleCreateSchema = z.object({
   action: z.enum(["NOTIFY_MANAGER", "UPDATE_MILESTONE_PROGRESS", "WRITE_AUDIT_EVENT"]),
-  condition: z.string().trim().min(4).max(500),
+  condition: z.string().trim().max(500),
   description: z.string().trim().max(2000).optional(),
-  enabled: z.boolean().default(true),
+  /**
+   * D-8: new rules are created as disabled drafts.
+   *
+   * The default is `false` so that a client which omits the field cannot
+   * accidentally create a live rule. Activating a rule is a separate, explicit
+   * PATCH that the UI exposes as the enable toggle, and which writes its own
+   * `automation.updated` audit row — so activation is always a deliberate act
+   * with an audit trail, never a side effect of creation.
+   *
+   * This matters most for the AI path: a rule interpreted from natural
+   * language would otherwise begin executing against live project data the
+   * instant it was saved, with no dry run and no review of its behaviour.
+   */
+  enabled: z.boolean().default(false),
   name: z.string().trim().min(2).max(160),
   trigger: z.enum(["TASK_OVERDUE", "TASK_STATUS_CHANGED", "PROJECT_HEALTH_CHANGED"]),
   /**
@@ -110,12 +130,15 @@ export const automationRuleCreateSchema = z.object({
    * purposes. Not required when creating rules directly.
    */
   sourcePolicy: z.string().trim().max(2000).optional(),
+}).refine((value) => validAutomationCondition(value.trigger, value.condition), {
+  path: ["condition"],
+  message: "Project health changes require an empty condition; task rules require a condition of at least four characters.",
 });
 
 export const automationRuleUpdateSchema = z
   .object({
     action: z.enum(["NOTIFY_MANAGER", "UPDATE_MILESTONE_PROGRESS", "WRITE_AUDIT_EVENT"]).optional(),
-    condition: z.string().trim().min(4).max(500).optional(),
+    condition: z.string().trim().max(500).optional(),
     description: z.string().trim().max(2000).nullable().optional(),
     enabled: z.boolean().optional(),
     name: z.string().trim().min(2).max(160).optional(),
@@ -372,14 +395,9 @@ export const simulationRequestSchema = z.object({
   snapshotToken: z.string().min(1).max(100).optional(),
 });
 
-/** POST /api/v1/intelligence/projects/:id/apply */
+/** Apply requires both the state digest and the signed reviewed proposal. */
 export const applySimulationSchema = z.object({
   change: simulationChangeSchema,
-  /**
-   * The token returned by simulate — a fingerprint of the state the proposal
-   * was reviewed against. Apply recomputes it from the live database inside its
-   * transaction and rejects a mismatch with 409, which also makes each
-   * proposal single-use: applying it changes the state it fingerprints.
-   */
   snapshotToken: z.string().min(1).max(100),
+  proposalToken: z.string().min(1).max(16000),
 });
