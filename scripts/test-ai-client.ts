@@ -146,11 +146,44 @@ async function main() {
     __setClientFactoryForTests(() => client as never);
     for await (const chunk of streamQuality("S", "U")) void chunk;
     check("ordinary quality calls have no simulation settings", calls.stream[1].config.thinkingConfig === undefined && calls.stream[1].config.responseMimeType === undefined);
-    const fallback = fakeClient({onStream: () => { throw new ApiError({message: "private-sentinel", status: 504}); }});
+    const fallback = fakeClient({
+      onStream: () => { throw new ApiError({message: "private-sentinel", status: 503}); },
+      onGenerate: () => ({text:'{"narration":"Recovered full narration."}', candidates:[{finishReason:"STOP"}]}),
+    });
     __setClientFactoryForTests(() => fallback.client as never);
-    let failed = false;
-    try { for await (const chunk of streamQuality("S", "U", { simulationNarration: true })) void chunk; } catch { failed = true; }
-    check("simulation narration failure does not retry buffered transport", failed && fallback.calls.stream.length === 1 && fallback.calls.generate.length === 0);
+    let recovered = "";
+    for await (const part of streamQuality("S", "U",{simulationNarration:true})) recovered += part;
+    check("simulation narration HTTP 503 recovers by buffered JSON transport exactly once", recovered === "Recovered full narration." && fallback.calls.stream.length === 1 && fallback.calls.generate.length === 1);
+    const bufferedConfig = fallback.calls.generate[0].config;
+    const bufferedHttp = bufferedConfig.httpOptions as {timeout:number;retryOptions:{attempts:number}};
+    check("simulation buffered fallback retains JSON and thinking policy with bounded timeout, no SDK retries", bufferedConfig.responseMimeType === "application/json" && JSON.stringify(bufferedConfig.thinkingConfig) === JSON.stringify(narrationConfig.thinkingConfig) && bufferedHttp.timeout > 0 && bufferedHttp.timeout <= Math.min(20_000, REQUEST_TIMEOUT_MS) && bufferedHttp.retryOptions.attempts === 1);
+    for (const status of [400, 401, 403, 429, 503]) {
+      const f = fakeClient({onStream: () => (async function* () {
+        if (status === 503) yield {text:'{"narration":"Partial'};
+        throw new ApiError({message:"private-sentinel",status});
+      })()});
+      __setClientFactoryForTests(() => f.client as never);
+      let failed = false, output = "";
+      try { for await (const part of streamQuality("S","U",{simulationNarration:true})) output += part; } catch { failed = true; }
+      check(`simulation narration HTTP ${status}: no retry for auth/quota/malformed or partial stream`, failed && output === "" && f.calls.stream.length === 1 && f.calls.generate.length === 0);
+    }
+    for (const response of [
+      {text:'{"narration":"Incomplete"}',candidates:[{finishReason:"MAX_TOKENS"}]},
+      {text:'{"narration":""}',candidates:[{finishReason:"STOP"}]},
+      new ApiError({message:"private-sentinel",status:429}),
+    ]) {
+      const f = fakeClient({onStream: () => {throw new ApiError({message:"private-sentinel",status:503});},onGenerate:()=>response});
+      __setClientFactoryForTests(() => f.client as never);
+      let failed = false, output = "";
+      try { for await (const part of streamQuality("S","U",{simulationNarration:true})) output += part; } catch { failed = true; }
+      check("simulation narration rejects bad buffered fallback with no third attempt", failed && output === "" && f.calls.stream.length === 1 && f.calls.generate.length === 1);
+    }
+    const aborted = new AbortController();
+    const cancelled = fakeClient({onStream: () => {aborted.abort();throw new ApiError({message:"private-sentinel",status:503});}});
+    __setClientFactoryForTests(() => cancelled.client as never);
+    let cancelledFailure = false;
+    try { for await (const part of streamQuality("S","U",{simulationNarration:true,signal:aborted.signal})) void part; } catch { cancelledFailure = true; }
+    check("simulation narration cancellation never triggers fallback", cancelledFailure && cancelled.calls.generate.length === 0);
     check("504 is classified as gateway timeout", toCleanError(new ApiError({message: "private-sentinel", status: 504}), "callFast").message.includes("gateway timeout (HTTP 504)"));
   }
 
@@ -470,6 +503,18 @@ async function main() {
       check("actual SDK: streaming to buffered transport exactly once", urls.length === 2 && urls[0].includes("streamGenerateContent") && urls[1].includes(":generateContent"));
       check("actual SDK: complete fallback output", result === "Buffered SDK result");
     }
+    for (const initialStatus of [503, 429]) {
+      const calls: {url:string; mime:string}[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({url:String(input),mime:JSON.parse(String(init?.body)).generationConfig.responseMimeType});
+        if (calls.length === 1) return new Response(JSON.stringify({error:{code:initialStatus,message:"private-response-sentinel"}}),{status:initialStatus,headers:{"content-type":"application/json"}});
+        return new Response(JSON.stringify({candidates:[{content:{role:"model",parts:[{text:'{"narration":"Verified recovered narration."}'}]},finishReason:"STOP"}]}),{status:200,headers:{"content-type":"application/json"}});
+      }) as typeof fetch;
+      __setClientFactoryForTests(() => new GoogleGenAI({apiKey:"fake-key-only-never-sent"}));
+      let output = "", rejected = false;
+      try { for await (const part of streamQuality("S","U",{simulationNarration:true})) output += part; } catch { rejected = true; }
+      check(`actual SDK simulation narration HTTP ${initialStatus}: bounded recovery or quota stop`, initialStatus === 503 ? !rejected && output === "Verified recovered narration." && calls.length === 2 && calls[0].url.includes("streamGenerateContent") && calls[1].url.includes(":generateContent") && calls.every(c=>c.mime==="application/json") : rejected && !output && calls.length === 1);
+    }
     for (const streamed of [false, true]) {
       let requests = 0;
       let transportSignal: AbortSignal | null = null;
@@ -515,3 +560,4 @@ main().catch((e) => {
   console.error("harness error:", e);
   process.exitCode = 1;
 });
+
