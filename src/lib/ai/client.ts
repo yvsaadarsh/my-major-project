@@ -194,30 +194,56 @@ export async function* streamQuality(
     const startedAt = performance.now();
     try {
       options.signal?.throwIfAborted();
-      const stream = await getClient().models.generateContentStream({
-        model: QUALITY_MODEL,
-        contents: userPrompt,
-        config: {
-          systemInstruction: systemPrompt,
-          maxOutputTokens: Math.min(QUALITY_MAX_TOKENS, 2048),
-          ...simulationThinking(QUALITY_MODEL),
-          responseMimeType: "application/json",
-          httpOptions: buildHttpOptions(false),
-          ...(options.signal ? { abortSignal: options.signal } : {}),
-        },
-      });
+      const client = getClient();
+      const config = {
+        systemInstruction: systemPrompt,
+        maxOutputTokens: Math.min(QUALITY_MAX_TOKENS, 2048),
+        ...simulationThinking(QUALITY_MODEL),
+        responseMimeType: "application/json",
+        httpOptions: buildHttpOptions(false),
+        ...(options.signal ? { abortSignal: options.signal } : {}),
+      };
       let raw = "";
       let completed = false;
       let firstTextMs: number | undefined;
-      for await (const chunk of stream) {
-        options.signal?.throwIfAborted();
-        const reason = chunk.candidates?.[0]?.finishReason;
-        if (reason && reason !== "STOP") throw new IncompleteCompletionError(reason);
-        if (reason === "STOP") completed = true;
-        if (chunk.text) {
-          if (firstTextMs === undefined && chunk.text.trim()) firstTextMs = Math.round(performance.now() - startedAt);
-          raw += chunk.text;
+      let transport = "streaming";
+      try {
+        const stream = await client.models.generateContentStream({
+          model: QUALITY_MODEL,
+          contents: userPrompt,
+          config,
+        });
+        for await (const chunk of stream) {
+          options.signal?.throwIfAborted();
+          const reason = chunk.candidates?.[0]?.finishReason;
+          if (reason && reason !== "STOP") throw new IncompleteCompletionError(reason);
+          if (reason === "STOP") completed = true;
+          if (chunk.text) {
+            if (firstTextMs === undefined && chunk.text.trim()) firstTextMs = Math.round(performance.now() - startedAt);
+            raw += chunk.text;
+          }
         }
+      } catch (error) {
+        // Match the existing quality transport recovery policy. Never restart
+        // after any meaningful model output, cancellation, quota/auth failure,
+        // incomplete completion, or exhaustion of the original time budget.
+        const remaining = Math.floor(REQUEST_TIMEOUT_MS - (performance.now() - startedAt));
+        if (raw.trim() || completed || options.signal?.aborted || remaining <= 0 ||
+            !(error instanceof ApiError) || ![500, 502, 503, 504].includes(error.status)) throw error;
+        console.info(`[gemini] simulation narration streaming HTTP ${error.status} before output; attempting one buffered JSON completion.`);
+        options.signal?.throwIfAborted();
+        const result = await client.models.generateContent({
+          model: QUALITY_MODEL,
+          contents: userPrompt,
+          config: { ...config, httpOptions: { ...config.httpOptions, timeout: Math.min(remaining, 20_000) } },
+        });
+        options.signal?.throwIfAborted();
+        if (result.candidates?.[0]?.finishReason !== "STOP") {
+          throw new IncompleteCompletionError(result.candidates?.[0]?.finishReason);
+        }
+        raw = result.text ?? "";
+        completed = true;
+        transport = "buffered";
       }
       options.signal?.throwIfAborted();
       if (!completed) throw new IncompleteCompletionError(undefined);
@@ -225,7 +251,7 @@ export async function* streamQuality(
       if (!parsed || typeof parsed !== "object" || !("narration" in parsed) ||
           typeof parsed.narration !== "string" || !parsed.narration.trim() ||
           parsed.narration.length > 8000) throw new Error("Invalid simulation narration");
-      console.info(`[gemini] simulation streaming narration completed elapsedMs=${Math.round(performance.now() - startedAt)} firstTextMs=${firstTextMs ?? -1}`);
+      console.info(`[gemini] simulation ${transport} narration completed elapsedMs=${Math.round(performance.now() - startedAt)} firstTextMs=${firstTextMs ?? -1}`);
       yield parsed.narration.trim();
       return;
     } catch (error) {
@@ -389,3 +415,4 @@ export function isAiConfigured(): boolean {
   const apiKey = process.env.GEMINI_API_KEY;
   return typeof apiKey === "string" && apiKey.trim().length > 0;
 }
+
