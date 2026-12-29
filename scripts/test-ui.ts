@@ -264,7 +264,7 @@ async function main() {
   // Task selectors use names, not manual database IDs. Test the actual
   // workspace component and its unchanged simulate payload without Gemini.
   const { SimulationWorkspace } = await import("../src/components/simulation/SimulationWorkspace");
-  let sentChanges: unknown[] = [];
+  const sentChanges: unknown[] = [];
   let taskReadFailure = false;
   let requestsMade: string[] = [];
   globalThis.fetch = (async (url: string, options: RequestInit) => {
